@@ -22,6 +22,26 @@ IP_CACHE_FILE = DATA_DIR / "ip_cache.json"
 
 ip_cache_lock = threading.RLock()
 
+# Use the ISO code when available. Directory names and localized IP data can
+# disagree even on the spelling of the same country.
+COUNTRY_CODES = {
+    "JP": "日本", "KR": "韩国", "TH": "泰国", "US": "美国", "GB": "英国",
+    "RU": "俄罗斯", "VN": "越南", "CN": "中国", "TW": "台湾", "HK": "香港",
+    "SG": "新加坡", "MY": "马来西亚", "ID": "印度尼西亚", "IN": "印度", "PH": "菲律宾",
+    "AU": "澳大利亚", "NZ": "新西兰", "CA": "加拿大", "UA": "乌克兰", "FR": "法国",
+    "DE": "德国", "NL": "荷兰", "SE": "瑞典", "NO": "挪威", "ES": "西班牙",
+    "TR": "土耳其", "ZA": "南非", "BR": "巴西", "AR": "阿根廷", "CL": "智利",
+    "MX": "墨西哥", "EG": "埃及", "RO": "罗马尼亚", "PL": "波兰", "KZ": "哈萨克斯坦",
+    "GE": "格鲁吉亚", "MN": "蒙古", "SA": "沙特阿拉伯", "IR": "伊朗", "IQ": "伊拉克",
+    "CO": "哥伦比亚", "KH": "柬埔寨", "IE": "爱尔兰", "IT": "意大利", "CH": "瑞士",
+    "BE": "比利时", "AT": "奥地利", "DK": "丹麦", "FI": "芬兰", "PT": "葡萄牙",
+    "GR": "希腊", "CZ": "捷克", "HU": "匈牙利", "IL": "以色列", "AE": "阿联酋",
+    "MO": "澳门", "IS": "冰岛", "LU": "卢森堡", "BY": "白俄罗斯", "PE": "秘鲁",
+    "MD": "摩尔多瓦", "RS": "塞尔维亚", "SK": "斯洛伐克", "SI": "斯洛文尼亚",
+    "HR": "克罗地亚", "BG": "保加利亚", "LT": "立陶宛", "LV": "拉脱维亚", "EE": "爱沙尼亚",
+    "MM": "缅甸", "CR": "哥斯达黎加", "GD": "格林纳达", "BD": "孟加拉国",
+}
+
 COUNTRY_TRANSLATIONS = {
     "Japan": "日本",
     "Korea Republic of": "韩国",
@@ -153,10 +173,17 @@ def is_config_tcp(config_text: str) -> bool:
         pass
     return False
 
+def normalize_proto(value: str) -> str:
+    proto = str(value).strip().lower()
+    if proto in ("tcp-client", "tcp4-client", "tcp4"):
+        return "tcp"
+    return "udp" if proto == "udp4" else proto
+
 def parse_remote(config_text: str, fallback_ip: str = "") -> tuple[str, int, str]:
     remote_host = fallback_ip
     remote_port = 0
     proto = "unknown"
+    remote_proto = ""
     for raw_line in config_text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
@@ -167,7 +194,8 @@ def parse_remote(config_text: str, fallback_ip: str = "") -> tuple[str, int, str
         elif parts[0].lower() == "remote" and len(parts) >= 3:
             remote_host = parts[1]
             remote_port = int(parts[2]) if parts[2].isdigit() else 0
-    return remote_host, remote_port, proto
+            remote_proto = parts[3] if len(parts) >= 4 and not parts[3].startswith(("#", ";")) else ""
+    return remote_host, remote_port, normalize_proto(remote_proto or proto)
 
 def get_physical_interface() -> str | None:
     try:
@@ -343,14 +371,8 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         ip = node.get("ip") or node.get("remote_host")
         if not ip:
             continue
-        if ip in cache and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600:
-            cached = cache[ip]
-            node["owner"] = cached.get("owner", "")
-            node["asn"] = cached.get("asn", "")
-            node["as_name"] = cached.get("as_name", "")
-            node["location"] = cached.get("location", "")
-            node["ip_type"] = cached.get("ip_type", "")
-            node["quality"] = cached.get("quality", "")
+        if ip in cache and "exit_country" in cache[ip] and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600:
+            node.update(cache[ip])
         else:
             if ip not in ips_to_query:
                 ips_to_query.append(ip)
@@ -365,7 +387,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         chunk = ips_to_query[i : i + chunk_size]
         payload = json.dumps(chunk).encode("utf-8")
         request = urllib.request.Request(
-            "http://ip-api.com/batch?lang=zh-CN&fields=status,message,query,country,regionName,city,isp,org,as,asname,proxy,hosting,mobile",
+            "http://ip-api.com/batch?lang=zh-CN&fields=status,message,query,country,countryCode,regionName,city,isp,org,as,asname,proxy,hosting,mobile",
             data=payload,
             headers={"Content-Type": "application/json", "User-Agent": "vpngate-manager/2.2"},
             method="POST",
@@ -377,16 +399,18 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                     if item.get("status") != "success":
                         continue
                     query_ip = item.get("query")
-                    if not query_ip:
+                    if query_ip not in chunk:
+                        continue
+                    if not all(isinstance(item.get(key), bool) for key in ("mobile", "proxy", "hosting")):
                         continue
 
                     ip_type = "residential"
-                    if item.get("mobile"):
-                        ip_type = "mobile"
-                    elif item.get("proxy"):
+                    if item.get("proxy"):
                         ip_type = "proxy"
                     elif item.get("hosting"):
                         ip_type = "hosting"
+                    elif item.get("mobile"):
+                        ip_type = "mobile"
 
                     quality = "normal"
                     if item.get("proxy"):
@@ -396,13 +420,15 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                     elif item.get("mobile"):
                         quality = "mobile"
 
-                    loc = " ".join(part for part in [item.get("country"), item.get("regionName"), item.get("city")] if part)
+                    country = COUNTRY_CODES.get(item.get("countryCode")) or item.get("country") or ""
+                    loc = " ".join(part for part in [country, item.get("regionName"), item.get("city")] if part)
 
                     new_entries[query_ip] = {
                         "owner": item.get("org") or item.get("isp") or "",
                         "asn": item.get("as") or "",
                         "as_name": item.get("asname") or "",
                         "location": loc,
+                        "exit_country": country,
                         "ip_type": ip_type,
                         "quality": quality,
                         "cached_at": now,
@@ -423,10 +449,4 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     for node in nodes:
         ip = node.get("ip") or node.get("remote_host")
         if ip in new_entries:
-            cached = new_entries[ip]
-            node["owner"] = cached.get("owner", "")
-            node["asn"] = cached.get("asn", "")
-            node["as_name"] = cached.get("as_name", "")
-            node["location"] = cached.get("location", "")
-            node["ip_type"] = cached.get("ip_type", "")
-            node["quality"] = cached.get("quality", "")
+            node.update(new_entries[ip])

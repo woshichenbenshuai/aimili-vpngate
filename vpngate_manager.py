@@ -2,10 +2,15 @@
 from __future__ import annotations
 
 import base64
+from collections import Counter, defaultdict
+from contextlib import contextmanager
 import csv
+import hashlib
+import ipaddress
 import json
 import os
 import queue
+import random
 import re
 import select
 import shlex
@@ -21,6 +26,7 @@ from pathlib import Path
 from typing import Any
 import concurrent.futures
 import html as html_lib
+from html.parser import HTMLParser
 import sys
 import uuid
 
@@ -46,18 +52,22 @@ PUBLICVPNLIST_FILTER_CANDIDATES = os.environ.get(
     "PUBLICVPNLIST_FILTER_CANDIDATES", "0"
 ).strip().lower() in {"1", "true", "yes", "on"}
 PUBLICVPNLIST_MAX_CONFIG_BYTES = int(os.environ.get("PUBLICVPNLIST_MAX_CONFIG_BYTES", "262144"))
+PUBLICVPNLIST_MAX_COUNTRY_PAGES = int(os.environ.get("PUBLICVPNLIST_MAX_COUNTRY_PAGES", "80"))
 MAX_NODE_LIST = int(os.environ.get("MAX_NODE_LIST", "0"))
 MAX_TEST_NODES = int(os.environ.get("MAX_TEST_NODES", "20"))
 MAX_TEST_WORKERS = int(os.environ.get("MAX_TEST_WORKERS", "10"))
 MAINTENANCE_PROBE_NODES = int(
-    os.environ.get("MAINTENANCE_PROBE_NODES", str(MAX_TEST_NODES))
+    os.environ.get("MAINTENANCE_PROBE_NODES", "120")
 )
+REFILL_INTERVAL_SECONDS = int(os.environ.get("REFILL_INTERVAL_SECONDS", "90"))
 FETCH_INTERVAL_SECONDS = int(os.environ.get("FETCH_INTERVAL_SECONDS", "960"))
 CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "960"))
 PROBE_RECHECK_INTERVAL_SECONDS = int(
     os.environ.get("PROBE_RECHECK_INTERVAL_SECONDS", str(6 * 60 * 60))
 )
-TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "3"))
+TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "60"))
+TARGET_VALID_COUNTRIES = int(os.environ.get("TARGET_VALID_COUNTRIES", "30"))
+NODE_RETENTION_SECONDS = int(os.environ.get("NODE_RETENTION_SECONDS", "86400"))
 MAX_SCAN_ROWS = int(os.environ.get("MAX_SCAN_ROWS", "1000"))
 OPENVPN_TEST_TIMEOUT_SECONDS = int(os.environ.get("OPENVPN_TEST_TIMEOUT_SECONDS", "35"))
 OPENVPN_CMD = os.environ.get("OPENVPN_CMD", "openvpn")
@@ -122,6 +132,16 @@ PUBLICVPNLIST_COUNTRY_SLUGS = {
 }
 
 COUNTRY_DISPLAY_ALIASES = {
+    "Russia": "俄罗斯",
+    "Croatia (LOCAL Name: Hrvatska)": "克罗地亚",
+    "Myanmar": "缅甸",
+    "Costa Rica": "哥斯达黎加",
+    "Grenada": "格林纳达",
+    "Bangladesh": "孟加拉国",
+    "Ecuador": "厄瓜多尔",
+    "Costa Rica": "哥斯达黎加",
+    "Croatia": "克罗地亚",
+    "Myanmar": "缅甸",
     "Belarus": "白俄罗斯",
     "Peru": "秘鲁",
     "South Korea": "韩国",
@@ -140,6 +160,8 @@ COUNTRY_DISPLAY_ALIASES = {
     "Estonia": "爱沙尼亚",
 }
 
+COUNTRY_NAMES = {**vpn_utils.COUNTRY_TRANSLATIONS, **COUNTRY_DISPLAY_ALIASES}
+
 ROOT_DIR = Path(sys.executable).resolve().parent if globals().get("__compiled__") else Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ["VPNGATE_DATA_DIR"]).resolve() if os.environ.get("VPNGATE_DATA_DIR") else ROOT_DIR / "vpngate_data"
 CONFIG_DIR = DATA_DIR / "configs"
@@ -150,6 +172,7 @@ BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 
 lock = threading.RLock()
 maintenance_lock = threading.Lock()
+collector_wakeup = threading.Event()
 active_sessions: dict[str, float] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 active_openvpn_node_id = ""
@@ -187,7 +210,7 @@ def write_json(path: Path, data: Any) -> None:
 
 def write_private_config(path: Path, content: str) -> None:
     path.parent.mkdir(exist_ok=True, parents=True)
-    path.write_text(content, encoding="utf-8")
+    path.write_bytes(content.encode("utf-8"))
     try:
         path.chmod(0o600)
     except OSError:
@@ -199,9 +222,6 @@ def read_json(path: Path, default: Any) -> Any:
             return json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             return default
-
-import hashlib
-import random
 
 def generate_random_password() -> str:
     import string
@@ -349,9 +369,10 @@ def log_to_json(level: str, module: str, message: str) -> None:
         print(f"[Log Error] Failed to write JSON log: {e}", flush=True)
 
 def set_state(**updates: Any) -> None:
-    state = get_state()
-    state.update(updates)
-    write_json(STATE_FILE, state)
+    with lock:
+        state = get_state()
+        state.update(updates)
+        write_json(STATE_FILE, state)
 
 def get_state() -> dict[str, Any]:
     global active_openvpn_node_id, is_connecting
@@ -359,12 +380,14 @@ def get_state() -> dict[str, Any]:
     state["active_openvpn_node_id"] = active_openvpn_node_id
     state["is_connecting"] = is_connecting
     state.setdefault("api_url", API_URL)
-    state.setdefault("target_valid_nodes", TARGET_VALID_NODES)
+    state["target_valid_nodes"] = TARGET_VALID_NODES
+    state["target_valid_countries"] = TARGET_VALID_COUNTRIES
     state.setdefault("publicvpnlist_url", PUBLICVPNLIST_URL)
     state.setdefault("publicvpnlist_data_url", PUBLICVPNLIST_DATA_URL)
     state.setdefault("publicvpnlist_limit", PUBLICVPNLIST_LIMIT)
     state.setdefault("publicvpnlist_filter_candidates", PUBLICVPNLIST_FILTER_CANDIDATES)
     state.setdefault("publicvpnlist_max_config_bytes", PUBLICVPNLIST_MAX_CONFIG_BYTES)
+    state.setdefault("publicvpnlist_max_country_pages", PUBLICVPNLIST_MAX_COUNTRY_PAGES)
     state.setdefault("max_node_list", MAX_NODE_LIST)
     state.setdefault("max_test_nodes", MAX_TEST_NODES)
     state.setdefault("max_test_workers", MAX_TEST_WORKERS)
@@ -390,13 +413,8 @@ def get_state() -> dict[str, Any]:
     state["port"] = ui_cfg.get("port", UI_PORT)
     nodes = cached_nodes()
     state["source_stats"] = source_stats(nodes)
-    state["available_nodes"] = sum(
-        1 for node in nodes if node.get("probe_status") == "available"
-    )
-    state["high_purity_nodes"] = sum(
-        1 for node in nodes if node_quality_allowed(node)
-    )
-    state["valid_nodes"] = state["high_purity_nodes"]
+    state.update(pool_stats(nodes))
+    state["available_nodes"] = state["high_purity_nodes"]
 
     return state
 
@@ -409,6 +427,13 @@ def parse_int(value: Any) -> int:
         return int(value)
     except (TypeError, ValueError):
         return 0
+
+
+def parse_float(value: Any) -> float:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return 0.0
 
 def fetch_api_text() -> str:
     return fetch_text_url(API_URL, accept="text/plain,*/*")
@@ -495,7 +520,7 @@ def node_source_name(node: dict[str, Any]) -> str:
 def node_endpoint_key(node: dict[str, Any]) -> str:
     host = str(node.get("ip") or node.get("remote_host") or node.get("host") or "").strip()
     port = parse_int(node.get("remote_port") or node.get("port"))
-    proto = str(node.get("proto") or node.get("transport") or "").strip().lower()
+    proto = vpn_utils.normalize_proto(node.get("proto") or node.get("transport") or "")
     return f"{host}|{port}|{proto}" if host else ""
 
 def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
@@ -507,16 +532,16 @@ def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
     ).casefold()
     reasons: list[str] = []
 
-    if ip_type == "residential":
-        score = 88
-    elif ip_type == "mobile":
-        score = 82
-    elif ip_type == "proxy" or quality == "proxy":
+    if ip_type == "proxy" or quality == "proxy":
         score = 5
         reasons.append("proxy_detected")
     elif ip_type == "hosting" or quality == "datacenter":
         score = 0
         reasons.append("hosting_detected")
+    elif ip_type == "residential":
+        score = 88
+    elif ip_type == "mobile":
+        score = 82
     else:
         score = 0
         reasons.append("network_type_unknown")
@@ -536,6 +561,9 @@ def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
 
     if not exit_type_allowed(ip_type):
         reasons.append("exit_type_not_allowed")
+    if str(info.get("exit_ip") or info.get("ip") or "").startswith(DENY_NODE_IP_PREFIXES):
+        score = 0
+        reasons.append("blocked_exit_prefix")
 
     score = max(0, min(100, int(score)))
     if not ip_type or ip_type == "normal":
@@ -555,9 +583,45 @@ def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
 def node_quality_allowed(node: dict[str, Any]) -> bool:
     return (
         exit_type_allowed(node.get("ip_type"))
+        and node.get("quality") not in ("proxy", "datacenter")
         and str(node.get("purity_status") or "") == "high"
         and parse_int(node.get("purity_score")) >= MIN_PURITY_SCORE
     )
+
+def node_ready(node: dict[str, Any], now: float | None = None) -> bool:
+    """Only a successful, recent measurement through the tunnel counts."""
+    if node.get("probe_status") != "available" or not node_quality_allowed(node):
+        return False
+    verified = float(node.get("exit_verified_at") or 0)
+    current = time.time() if now is None else now
+    return bool(
+        node.get("exit_ip") and verified
+        and (PROBE_RECHECK_INTERVAL_SECONDS <= 0 or current - verified < PROBE_RECHECK_INTERVAL_SECONDS)
+        and not str(node["exit_ip"]).startswith(DENY_NODE_IP_PREFIXES)
+        and not hard_candidate_reject_reason(node)
+    )
+
+def verified_exits(nodes: list[dict[str, Any]], now: float) -> dict[str, str]:
+    exits: dict[str, str] = {}
+    for node in nodes:
+        if node_ready(node, now):
+            exits[node["exit_ip"]] = node.get("exit_country") or exits.get(node["exit_ip"], "")
+    return exits
+
+def pool_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
+    now = time.time()
+    exits = verified_exits(nodes, now)
+    countries = Counter(country for country in exits.values() if country)
+    return {
+        "high_purity_nodes": sum(node_ready(n, now) for n in nodes),
+        "valid_nodes": len(exits),
+        "valid_countries": len(countries),
+        "valid_by_country": dict(countries),
+    }
+
+def needs_refill(nodes: list[dict[str, Any]]) -> bool:
+    stats = pool_stats(nodes)
+    return stats["valid_nodes"] < TARGET_VALID_NODES or stats["valid_countries"] < TARGET_VALID_COUNTRIES
 
 def finalize_probe_result(
     base: dict[str, Any],
@@ -574,15 +638,17 @@ def finalize_probe_result(
         "last_probe_at": now,
     }
     if enrichment is not None:
-        for key in ("owner", "asn", "as_name", "location", "ip_type", "quality"):
+        result["exit_ip"] = enrichment.get("ip", "")
+        for key in ("owner", "asn", "as_name", "location", "ip_type", "quality", "exit_country"):
             if key in enrichment:
                 result[key] = enrichment.get(key, "")
         apply_purity_score(result)
-        if ok and not node_quality_allowed(result):
+        if ok and (not result["exit_ip"] or not node_quality_allowed(result)):
             ok = False
             reasons = ", ".join(result.get("purity_reasons") or []) or "quality_policy"
             result["probe_message"] = f"Rejected by IP quality policy: {reasons}"
     else:
+        ok = False
         for key in (
             "owner", "asn", "as_name", "location", "ip_type", "quality",
             "purity_score", "purity_status", "purity_reasons",
@@ -596,6 +662,7 @@ def finalize_probe_result(
     if ok:
         successes += 1
         result["last_success_at"] = now
+        result["exit_verified_at"] = now
         result["consecutive_failures"] = 0
     else:
         failures += 1
@@ -705,47 +772,25 @@ def normalize_country_key(value: Any) -> str:
 def has_cjk_text(value: Any) -> bool:
     return bool(re.search(r"[\u4e00-\u9fff]", str(value or "")))
 
+COUNTRY_INDEX = {
+    normalize_country_key(name): display
+    for name, display in {**COUNTRY_NAMES, **vpn_utils.COUNTRY_CODES}.items()
+}
+
 def country_display_name(value: Any) -> str:
     raw = str(value or "").strip()
-    if not raw:
-        return ""
-    direct = COUNTRY_DISPLAY_ALIASES.get(raw) or vpn_utils.COUNTRY_TRANSLATIONS.get(raw)
-    if direct:
-        return str(direct)
-    raw_key = normalize_country_key(raw)
-    for english, display in {**vpn_utils.COUNTRY_TRANSLATIONS, **COUNTRY_DISPLAY_ALIASES}.items():
-        if raw_key == normalize_country_key(english) or raw_key == normalize_country_key(display):
-            return str(display)
-    return raw if has_cjk_text(raw) else ""
+    return COUNTRY_INDEX.get(normalize_country_key(raw)) or (raw if has_cjk_text(raw) else "")
 
-def country_match_keys(value: Any) -> set[str]:
-    raw = str(value or "").strip()
-    if not raw:
-        return set()
-
-    values = {raw, raw.replace("_", " "), raw.replace("-", " ")}
-    translated = country_display_name(raw)
-    if translated:
-        values.add(translated)
-
-    raw_key = normalize_country_key(raw)
-    for english, display in {**vpn_utils.COUNTRY_TRANSLATIONS, **COUNTRY_DISPLAY_ALIASES}.items():
-        if raw_key in {normalize_country_key(english), normalize_country_key(display)}:
-            values.add(english)
-            values.add(display)
-
-    return {key for item in values if (key := normalize_country_key(item))}
 
 def country_matches(country_filter: str | None, *values: Any) -> bool:
     if not country_filter:
         return True
-    wanted = country_match_keys(country_filter)
-    if not wanted:
-        return True
-    for value in values:
-        if wanted & country_match_keys(value):
-            return True
-    return False
+    wanted = normalize_country_key(country_display_name(country_filter) or country_filter)
+    return bool(wanted) and any(
+        wanted == normalize_country_key(country_display_name(value) or value)
+        for value in values
+    )
+
 
 def publicvpnlist_country_slug(country_filter: str | None) -> str:
     raw = str(country_filter or "").strip()
@@ -753,7 +798,7 @@ def publicvpnlist_country_slug(country_filter: str | None) -> str:
         return ""
 
     raw_key = normalize_country_key(raw)
-    for english, display in {**vpn_utils.COUNTRY_TRANSLATIONS, **COUNTRY_DISPLAY_ALIASES}.items():
+    for english, display in COUNTRY_NAMES.items():
         if raw_key in {normalize_country_key(english), normalize_country_key(display)}:
             return PUBLICVPNLIST_COUNTRY_SLUGS.get(english, re.sub(r"[^a-z0-9]+", "-", english.lower()).strip("-"))
 
@@ -787,6 +832,22 @@ def publicvpnlist_country_urls(country_filter: str | None, home_html: str) -> li
             urls.append(url)
     return urls
 
+
+def publicvpnlist_all_country_urls(home_html: str) -> list[str]:
+    """Return every same-origin country page advertised by the directory."""
+    urls: list[str] = []
+    seen: set[str] = set()
+    pattern = re.compile(
+        r'<a[^>]+href=["\'](?P<href>/country/(?P<slug>[^/"\']+)/?)["\']',
+        re.IGNORECASE,
+    )
+    for match in pattern.finditer(home_html):
+        url = urllib.parse.urljoin(PUBLICVPNLIST_URL, match.group("href"))
+        if url not in seen and publicvpnlist_same_origin(url):
+            urls.append(url)
+            seen.add(url)
+    return urls[:PUBLICVPNLIST_MAX_COUNTRY_PAGES]
+
 def known_country_options() -> list[str]:
     countries: dict[str, str] = {}
     for value in list(vpn_utils.COUNTRY_TRANSLATIONS.keys()) + list(COUNTRY_DISPLAY_ALIASES.keys()):
@@ -794,30 +855,52 @@ def known_country_options() -> list[str]:
         if display and has_cjk_text(display):
             countries.setdefault(normalize_country_key(display), display)
     for node in cached_nodes():
-        display = country_display_name(node.get("country"))
-        if display and has_cjk_text(display):
+        display = node.get("exit_country") or node.get("country") or node.get("country_short")
+        if display:
             countries.setdefault(normalize_country_key(display), display)
     return sorted(countries.values())
 
+class _PublicVPNListEntryParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.entries: list[dict[str, Any]] = []
+        self.seen: set[str] = set()
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() not in {"a", "button"}:
+            return
+        values = {str(key).lower(): str(value or "") for key, value in attrs}
+        prefix = "data-download-"
+        if not values.get(prefix + "country"):
+            return
+        item_id = values.get("data-id", "")
+        if not item_id:
+            href = values.get("href", "")
+            match = re.search(r"/download/(\d+)/?", href)
+            item_id = match.group(1) if match else ""
+        if not item_id or item_id in self.seen:
+            return
+        item = {
+            "id": item_id,
+            "country": values.get(prefix + "country", ""),
+            "code": values.get(prefix + "code", ""),
+            "host": values.get(prefix + "host", ""),
+            "ip": values.get(prefix + "ip", ""),
+            "speed": values.get(prefix + "speed", ""),
+            "latency": values.get(prefix + "latency", ""),
+            "proto": values.get(prefix + "proto", ""),
+            "port": values.get(prefix + "port", ""),
+            "score": values.get(prefix + "score", ""),
+        }
+        self.entries.append(item)
+        self.seen.add(item_id)
+
+
 def parse_publicvpnlist_entries(html: str) -> list[dict[str, Any]]:
-    pattern = re.compile(
-        r'href="/download/(?P<id>\d+)/"[^>]*data-download-country="(?P<country>[^"]*)"[^>]*'
-        r'data-download-code="(?P<code>[^"]*)"[^>]*data-download-host="(?P<host>[^"]*)"[^>]*'
-        r'data-download-ip="(?P<ip>[^"]*)"[^>]*data-download-speed="(?P<speed>[^"]*)"[^>]*'
-        r'data-download-latency="(?P<latency>[^"]*)"[^>]*data-download-proto="(?P<proto>[^"]*)"[^>]*'
-        r'data-download-port="(?P<port>[^"]*)"[^>]*data-download-score="(?P<score>[^"]*)"',
-        re.IGNORECASE,
-    )
-    entries: list[dict[str, Any]] = []
-    seen: set[str] = set()
-    for match in pattern.finditer(html):
-        item = {key: urllib.parse.unquote(value) for key, value in match.groupdict().items()}
-        item_id = item.get("id", "")
-        if not item_id or item_id in seen:
-            continue
-        seen.add(item_id)
-        entries.append(item)
-    return entries
+    parser = _PublicVPNListEntryParser()
+    parser.feed(html)
+    parser.close()
+    return parser.entries
 
 def publicvpnlist_same_origin(url: str) -> bool:
     base = urllib.parse.urlsplit(PUBLICVPNLIST_URL)
@@ -828,20 +911,36 @@ def publicvpnlist_same_origin(url: str) -> bool:
     candidate_port = candidate.port or (443 if candidate.scheme == "https" else 80)
     return candidate_port == base_port
 
+def profile_hash_matches(profile_bytes: bytes, expected: str) -> bool:
+    if not expected or hashlib.sha256(profile_bytes).hexdigest() == expected:
+        return True
+    # PublicVPNList hashes the original file, then may append this TLS safeguard.
+    # Accept that exact standalone line only. Keep it in the cached/running profile.
+    for suffix in (b"remote-cert-tls server\n", b"remote-cert-tls server\r\n"):
+        if profile_bytes.endswith(b"\n" + suffix):
+            return hashlib.sha256(profile_bytes[:-len(suffix)]).hexdigest() == expected
+    return False
+
+
 def validate_openvpn_profile(profile_bytes: bytes, expected_hash: str = "") -> str:
     if len(profile_bytes) > PUBLICVPNLIST_MAX_CONFIG_BYTES:
         raise RuntimeError(
             f"PublicVPNList profile is too large: {len(profile_bytes)} bytes"
         )
-    actual_hash = hashlib.sha256(profile_bytes).hexdigest()
     expected = str(expected_hash or "").strip().lower()
-    if expected and expected != actual_hash:
-        raise RuntimeError(
-            f"PublicVPNList profile hash mismatch: expected {expected}, got {actual_hash}"
-        )
+    if not profile_hash_matches(profile_bytes, expected):
+        raise RuntimeError("PublicVPNList profile hash mismatch")
 
-    profile_text = profile_bytes.decode("utf-8", errors="replace")
+    profile_text = profile_bytes.decode("utf-8")
     dangerous_directives = {
+        "config",
+        "cd",
+        "daemon",
+        "log",
+        "log-append",
+        "writepid",
+        "status",
+        "iproute",
         "auth-user-pass-verify",
         "client-connect",
         "down",
@@ -860,7 +959,9 @@ def validate_openvpn_profile(profile_bytes: bytes, expected_hash: str = "") -> s
         line = raw_line.strip()
         if not line or line.startswith(("#", ";")):
             continue
-        directive = line.split(None, 1)[0].lower()
+        directive = line.split(None, 1)[0].lower().strip("'\"")
+        if directive.startswith("--"):
+            directive = directive[2:]
         if directive in dangerous_directives:
             raise RuntimeError(f"PublicVPNList profile contains blocked directive: {directive}")
     return profile_text
@@ -916,7 +1017,7 @@ def publicvpnlist_entry_to_node(entry: dict[str, Any], config_text: str = "") ->
     country_code = str(entry.get("code") or entry.get("country") or "").upper().replace("-", "_")
     country_display = country_display_name(country_name) or country_display_name(country_code) or country_name or country_code
     entry_port = parse_int(entry.get("port"))
-    entry_proto = str(entry.get("proto") or entry.get("transport") or "unknown").strip().lower()
+    entry_proto = vpn_utils.normalize_proto(entry.get("proto") or entry.get("transport") or "unknown")
     remote_host, remote_port, proto = vpn_utils.parse_remote(config_text, ip) if config_text else (ip, entry_port, entry_proto)
     if not remote_host:
         remote_host = ip
@@ -952,7 +1053,7 @@ def publicvpnlist_entry_to_node(entry: dict[str, Any], config_text: str = "") ->
         "ip": ip,
         "score": parse_int(entry.get("technicalQualityScore") or entry.get("score")),
         "ping": parse_int(latency),
-        "speed": int(float(str(speed_mbps or "0")) * 1000 * 1000 / 8),
+        "speed": int(parse_float(speed_mbps) * 1000 * 1000 / 8),
         "sessions": parse_int(entry.get("sessions")),
         "owner": "",
         "asn": "",
@@ -965,6 +1066,8 @@ def publicvpnlist_entry_to_node(entry: dict[str, Any], config_text: str = "") ->
         "config_text": config_text,
         "config_available": bool(entry.get("configAvailable", True)),
         "config_hash": str(entry.get("configHash") or entry.get("config_sha256") or ""),
+        "upstream_fresh": entry.get("isFresh") is True and entry.get("lastCheckOk") is True,
+        "upstream_successes_7d": parse_int(entry.get("successfulChecks7d")),
         "publicvpnlist_numeric_id": parse_int(entry.get("id")),
         "publicvpnlist_detail_url": detail_url,
         "proto": proto,
@@ -1014,11 +1117,11 @@ def ensure_node_config(node: dict[str, Any]) -> str:
     if config_file:
         config_path = Path(config_file)
         try:
-            cached_config = config_path.read_text(encoding="utf-8", errors="replace")
+            with config_path.open("rb") as stream:
+                cached_bytes = stream.read(PUBLICVPNLIST_MAX_CONFIG_BYTES + 1)
             expected_hash = str(node.get("config_hash") or "").strip().lower()
-            cached_hash = hashlib.sha256(cached_config.encode("utf-8")).hexdigest()
-            if cached_config.strip() and (not expected_hash or cached_hash == expected_hash):
-                cached_config = validate_openvpn_profile(cached_config.encode("utf-8"), expected_hash)
+            if cached_bytes.strip() and profile_hash_matches(cached_bytes, expected_hash):
+                cached_config = validate_openvpn_profile(cached_bytes, expected_hash)
                 node["config_text"] = cached_config
                 return cached_config
         except OSError:
@@ -1032,7 +1135,7 @@ def ensure_node_config(node: dict[str, Any]) -> str:
         raise RuntimeError(f"PublicVPNList node {node.get('id', '')} has no downloadable profile ID")
 
     expected_port = parse_int(node.get("remote_port"))
-    expected_proto = str(node.get("proto") or "").strip().lower()
+    expected_proto = vpn_utils.normalize_proto(node.get("proto") or "unknown")
     config_text = download_publicvpnlist_config(
         str(numeric_id),
         expected_hash=str(node.get("config_hash") or ""),
@@ -1053,7 +1156,7 @@ def ensure_node_config(node: dict[str, Any]) -> str:
         raise RuntimeError(
             f"PublicVPNList profile port mismatch: expected {expected_port}, got {remote_port}"
         )
-    if expected_proto and proto != "unknown" and expected_proto != proto.lower():
+    if expected_proto != "unknown" and proto != "unknown" and expected_proto != proto:
         raise RuntimeError(
             f"PublicVPNList profile protocol mismatch: expected {expected_proto}, got {proto}"
         )
@@ -1071,7 +1174,6 @@ def fetch_publicvpnlist_html_fallback(
     country_filter: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rejected: dict[str, int] = {}
-    nodes: list[dict[str, Any]] = []
     home_html = fetch_text_url(PUBLICVPNLIST_URL, timeout=45)
     page_htmls: list[str] = []
     if country_filter:
@@ -1084,7 +1186,26 @@ def fetch_publicvpnlist_html_fallback(
         if not page_htmls:
             page_htmls.append(home_html)
     else:
+        # The home page only shows a small sample. If the JSON endpoint is
+        # unavailable, fan out across all advertised country pages so rare
+        # regions remain discoverable instead of being silently dropped.
+        country_urls = publicvpnlist_all_country_urls(home_html)
         page_htmls.append(home_html)
+        if country_urls:
+            def fetch_country_page(url: str) -> str:
+                return fetch_text_url(url, timeout=20)
+
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(12, len(country_urls))
+            ) as executor:
+                futures = {executor.submit(fetch_country_page, url): url for url in country_urls}
+                for future in concurrent.futures.as_completed(futures):
+                    url = futures[future]
+                    try:
+                        page_htmls.append(future.result())
+                    except Exception as exc:
+                        rejected["country_page_failed"] = rejected.get("country_page_failed", 0) + 1
+                        print(f"[publicvpnlist] country page failed {url}: {exc}", flush=True)
 
     entries: list[dict[str, Any]] = []
     seen_entry_ids: set[str] = set()
@@ -1098,42 +1219,14 @@ def fetch_publicvpnlist_html_fallback(
             entries.append(entry)
             seen_entry_ids.add(entry_id)
 
-    limit = PUBLICVPNLIST_LIMIT if PUBLICVPNLIST_LIMIT > 0 else 40
-    for entry in entries[:limit]:
-        node = None
-        endpoint_key = publicvpnlist_endpoint_key(entry)
-        if not endpoint_key or endpoint_key in seen_endpoints:
-            continue
-        try:
-            config_text = download_publicvpnlist_config(str(entry["id"]))
-            node = publicvpnlist_entry_to_node(entry, config_text)
-        except Exception as exc:
-            rejected["download_failed"] = rejected.get("download_failed", 0) + 1
-            print(f"[publicvpnlist] failed to download {entry.get('id')}: {exc}", flush=True)
-            continue
-        if is_blacklisted(node, blacklist):
-            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
-            continue
-        hard_reason = hard_candidate_reject_reason(node)
-        if hard_reason:
-            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
-            continue
-        if PUBLICVPNLIST_FILTER_CANDIDATES:
-            reject_reason = clean_candidate_reject_reason(node)
-            if reject_reason:
-                rejected[reject_reason] = rejected.get(reject_reason, 0) + 1
-                continue
-        nodes.append(node)
-        seen_endpoints.add(endpoint_key)
-    return nodes, rejected
+    return publicvpnlist_nodes(entries, blacklist, seen_endpoints, country_filter, rejected)
+
 
 def fetch_publicvpnlist_candidates(
     blacklist: dict[str, dict[str, Any]],
     seen_endpoints: set[str],
     country_filter: str | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    rejected: dict[str, int] = {}
-    nodes: list[dict[str, Any]] = []
     try:
         entries = fetch_publicvpnlist_dataset()
     except Exception as exc:
@@ -1146,6 +1239,17 @@ def fetch_publicvpnlist_candidates(
         fallback_rejected["full_dataset_fallback"] = 1
         return fallback_nodes, fallback_rejected
 
+    return publicvpnlist_nodes(entries, blacklist, seen_endpoints, country_filter, {})
+
+def publicvpnlist_nodes(
+    entries: list[dict[str, Any]],
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None,
+    rejected: dict[str, int],
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    nodes = []
+    observed = seen_endpoints.copy()
     for entry in entries:
         if not entry.get("active", True):
             rejected["inactive"] = rejected.get("inactive", 0) + 1
@@ -1157,12 +1261,13 @@ def fetch_publicvpnlist_candidates(
             country_filter,
             entry.get("countryName"),
             entry.get("country"),
+            entry.get("code"),
         ):
             continue
         ip = str(entry.get("ip") or entry.get("host") or "")
         endpoint_key = publicvpnlist_endpoint_key(entry)
-        if not ip or not endpoint_key or endpoint_key in seen_endpoints:
-            if endpoint_key and endpoint_key in seen_endpoints:
+        if not ip or not endpoint_key or endpoint_key in observed:
+            if endpoint_key and endpoint_key in observed:
                 rejected["duplicate"] = rejected.get("duplicate", 0) + 1
             continue
         try:
@@ -1184,9 +1289,10 @@ def fetch_publicvpnlist_candidates(
                 rejected[reject_reason] = rejected.get(reject_reason, 0) + 1
                 continue
         nodes.append(node)
-        seen_endpoints.add(endpoint_key)
-        if PUBLICVPNLIST_LIMIT > 0 and len(nodes) >= PUBLICVPNLIST_LIMIT:
-            break
+        observed.add(endpoint_key)
+    if 0 < PUBLICVPNLIST_LIMIT < len(nodes):
+        nodes = balanced_slice(nodes, PUBLICVPNLIST_LIMIT, Counter(), time.time())
+    seen_endpoints.update(node_endpoint_key(node) for node in nodes)
     return nodes, rejected
 
 def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
@@ -1281,9 +1387,8 @@ def source_stats(nodes: list[dict[str, Any]]) -> dict[str, dict[str, int]]:
             {"total": 0, "available": 0, "high_purity": 0, "unavailable": 0},
         )
         entry["total"] += 1
-        if node.get("probe_status") == "available":
+        if node_ready(node):
             entry["available"] += 1
-        if node_quality_allowed(node):
             entry["high_purity"] += 1
         if node.get("probe_status") == "unavailable":
             entry["unavailable"] += 1
@@ -1362,7 +1467,7 @@ def openvpn_command(config_file: str, route_nopull: bool, dev: str = "tun0") -> 
         pass
         
     if route_nopull:
-        command.append("--route-nopull")
+        command.extend(["--route-nopull", "--route-noexec"])
     return command
 
 def stop_process(process: subprocess.Popen[str] | None) -> None:
@@ -1405,6 +1510,7 @@ def update_handshake_status(line_lower: str) -> None:
 
 def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bool, timeout: int | None = None, dev: str = "tun0") -> tuple[bool, str, subprocess.Popen[str] | None]:
     limit = timeout if timeout is not None else OPENVPN_TEST_TIMEOUT_SECONDS
+    report_progress = keep_alive and dev == "tun0"
     try:
         process = subprocess.Popen(
             openvpn_command(config_file, route_nopull, dev),
@@ -1429,7 +1535,7 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
             if not startup_done[0]:
                 lines.put(line.rstrip())
             else:
-                if keep_alive:
+                if report_progress:
                     print(f"[OpenVPN] {line.rstrip()}", flush=True)
         if not startup_done[0]:
             lines.put(None)
@@ -1451,10 +1557,10 @@ def run_openvpn_until_ready(config_file: str, keep_alive: bool, route_nopull: bo
         if line:
             tail.append(line)
             tail = tail[-8:]
-            if keep_alive:
+            if report_progress:
                 print(f"[OpenVPN] {line}", flush=True)
         lower = line.lower()
-        if keep_alive:
+        if report_progress:
             update_handshake_status(lower)
         if "initialization sequence completed" in lower:
             ok = True
@@ -1517,7 +1623,6 @@ def stop_active_openvpn() -> None:
     stop_process(active_openvpn_process)
     active_openvpn_process = None
     active_openvpn_node_id = ""
-    kill_existing_openvpn_processes()
 
 def active_openvpn_running() -> bool:
     return active_openvpn_process is not None and active_openvpn_process.poll() is None
@@ -1552,7 +1657,7 @@ test_indexes_lock = threading.Lock()
 def get_free_test_index() -> int:
     with test_indexes_lock:
         for idx in range(1, 100):
-            if idx not in active_test_indexes:
+            if idx not in active_test_indexes and not Path(f"/sys/class/net/tun{idx}").exists():
                 active_test_indexes.add(idx)
                 return idx
         raise RuntimeError("No free temporary TUN interface is available")
@@ -1561,172 +1666,130 @@ def release_test_index(idx: int) -> None:
     with test_indexes_lock:
         active_test_indexes.discard(idx)
 
-def test_node_by_id(node_id: str) -> dict[str, Any]:
-    with lock:
-        nodes = read_json(NODES_FILE, [])
-        stored_node = next((item for item in nodes if item.get("id") == node_id), None)
-        if not stored_node:
-            raise ValueError(f"Node not found: {node_id}")
-        node = dict(stored_node)
+@contextmanager
+def probe_route(idx: int):
+    """Install only a per-device lookup, never change the main table or tun0."""
+    dev = f"tun{idx}"
+    table = str(20000 + idx)
+    route = ["default", "dev", dev, "table", table]
+    rule = ["oif", dev, "table", table]
 
-    config_text = ensure_node_config(node)
-    h = str(node.get("remote_host") or node.get("ip"))
-    p = parse_int(node.get("remote_port"))
-    fallback_ping = parse_int(node.get("ping"))
+    def change(kind: str, action: str, args: list[str]) -> None:
+        subprocess.run(["ip", "-4", kind, action, *args], capture_output=True,
+                       check=action == "add", timeout=3)
 
-    temp_path = CONFIG_DIR / f".probe_{safe_name(node_id)}_{uuid.uuid4().hex}.ovpn"
+    change("route", "add", route)
     try:
-        CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-        write_private_config(temp_path, config_text)
-    except Exception as e:
+        change("rule", "add", rule)
         try:
-            if temp_path.exists():
-                temp_path.unlink()
-        except Exception:
-            pass
-        raise RuntimeError(f"Failed to write temp config file: {e}")
-
-    latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-    
-    idx = get_free_test_index()
-    try:
-        try:
-            ok, message, _ = run_openvpn_until_ready(str(temp_path), keep_alive=False, route_nopull=True, timeout=12, dev=f"tun{idx}")
+            yield dev
         finally:
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
+            change("rule", "del", rule)
     finally:
-        release_test_index(idx)
+        change("route", "del", route)
 
-    temp_node = {
-        "id": node_id,
-        "ip": h,
-        "remote_host": h,
-        "remote_port": p,
-        "owner": "",
-        "asn": "",
-        "as_name": "",
-        "location": "",
-        "ip_type": "",
-        "quality": "",
-    }
-    enrichment = None
-    if ok:
-        vpn_utils.enrich_ip_info([temp_node])
-        enrichment = temp_node
-    result_fields = finalize_probe_result(
-        node,
-        ok,
-        message,
-        latency,
-        enrichment,
+
+def measure_exit_ip(dev: str | None = None) -> tuple[str, int]:
+    # Force curl to use the test interface or the local SOCKS gateway, even if
+    # the service inherits proxy settings. An unbound request is never valid.
+    transport = (
+        ["--noproxy", "*", "--interface", f"if!{dev}"] if dev else
+        ["--noproxy", "", "--proxy", f"socks5h://127.0.0.1:{LOCAL_PROXY_PORT}"]
     )
-
-    with lock:
-        nodes = read_json(NODES_FILE, [])
-        node = next((item for item in nodes if item.get("id") == node_id), None)
-        if node:
-            node.update(result_fields)
-            
-            sorted_nodes = sort_all_nodes(nodes)
-            write_json(NODES_FILE, sorted_nodes)
-            res = next((item for item in sorted_nodes if item.get("id") == node_id), node)
-            return res
-        else:
-            return {}
-
-def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
-    with lock:
-        nodes = read_json(NODES_FILE, [])
-        to_test = [n for n in nodes if n.get("id") in node_ids]
-        if MAX_TEST_NODES > 0:
-            to_test = to_test[:MAX_TEST_NODES]
-    node_by_id = {str(node.get("id")): node for node in to_test}
-        
-    def test_worker(n_info: dict[str, Any]) -> dict[str, Any]:
-        n_info = dict(n_info)
-        node_id = n_info["id"]
-        config_text = ensure_node_config(n_info)
-        h = str(n_info.get("remote_host") or n_info.get("ip"))
-        p = parse_int(n_info.get("remote_port"))
-        fallback_ping = parse_int(n_info.get("ping"))
-        
-        temp_path = CONFIG_DIR / f".probe_{safe_name(node_id)}_{uuid.uuid4().hex}.ovpn"
+    for url in ("https://api.ipify.org", "https://checkip.amazonaws.com"):
         try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            write_private_config(temp_path, config_text)
-        except Exception as e:
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
-            raise RuntimeError(f"Failed to write temp config file: {e}")
-            
-        latency = vpn_utils.ping_latency_ms(h, p, fallback_ping)
-        idx = get_free_test_index()
-        try:
-            ok, message, _ = run_openvpn_until_ready(
-                str(temp_path),
-                keep_alive=False,
-                route_nopull=True,
-                timeout=12,
-                dev=f"tun{idx}",
+            started = time.monotonic()
+            res = subprocess.run(
+                ["curl", "-q", "-4", "-fsS", "--max-time", "6", "--max-filesize", "128", *transport, url],
+                capture_output=True, text=True, timeout=7,
             )
+            if res.returncode != 0:
+                continue
+            ip = ipaddress.IPv4Address(res.stdout.strip())
+            if ip.is_global and not ip.is_multicast:
+                return str(ip), max(1, int((time.monotonic() - started) * 1000))
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            continue
+    raise RuntimeError("无法通过 VPN 隧道确认公网出口 IP")
+
+
+def probe_tunnel(node: dict[str, Any]) -> tuple[str, int]:
+    config_text = ensure_node_config(node)
+    temp_path = CONFIG_DIR / f".probe_{uuid.uuid4().hex}.ovpn"
+    idx = get_free_test_index()
+    process = None
+    try:
+        write_private_config(temp_path, config_text)
+        ok, message, process = run_openvpn_until_ready(
+            str(temp_path), keep_alive=True, route_nopull=True, dev=f"tun{idx}",
+        )
+        if not ok or process is None:
+            raise RuntimeError(message)
+        with probe_route(idx) as dev:
+            return measure_exit_ip(dev)
+    finally:
+        try:
+            stop_process(process)
         finally:
             release_test_index(idx)
-            try:
-                if temp_path.exists():
-                    temp_path.unlink()
-            except Exception:
-                pass
-            
-        enrichment = None
-        if ok:
-            ip_to_enrich = {
-                "ip": n_info.get("ip"),
-                "remote_host": h,
-                "owner": "",
-                "asn": "",
-                "as_name": "",
-                "location": "",
-                "ip_type": "",
-                "quality": "",
-            }
-            vpn_utils.enrich_ip_info([ip_to_enrich])
-            enrichment = ip_to_enrich
-        return finalize_probe_result(n_info, ok, message, latency, enrichment)
+            temp_path.unlink(missing_ok=True)
 
-    updated_nodes_map = {}
-    worker_count = min(len(to_test), max(1, MAX_TEST_WORKERS))
-    with concurrent.futures.ThreadPoolExecutor(max_workers=worker_count or 1) as executor:
-        futures = {executor.submit(test_worker, n): n["id"] for n in to_test}
+
+def test_node_by_id(node_id: str) -> dict[str, Any]:
+    results = test_multiple_nodes([node_id])
+    if results:
+        return results[0]
+    raise ValueError(f"Node not found or changed: {node_id}")
+
+
+def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
+    # Respect the scheduler's order even when nodes.json is sorted for display.
+    by_id = {node["id"]: node for node in cached_nodes()}
+    to_test = [by_id[nid] for nid in dict.fromkeys(node_ids) if nid in by_id]
+    if MAX_TEST_NODES > 0:
+        to_test = to_test[:MAX_TEST_NODES]
+    if not to_test:
+        return []
+
+    updates = {}
+    measurements = {}
+    with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(to_test), max(1, MAX_TEST_WORKERS))) as executor:
+        futures = {
+            executor.submit(probe_tunnel, dict(n)): n
+            for n in to_test if n["id"] != active_openvpn_node_id
+        }
         for future in concurrent.futures.as_completed(futures):
-            nid = futures[future]
+            node = futures[future]
             try:
-                res = future.result()
-                updated_nodes_map[nid] = res
-            except Exception as e:
-                updated_nodes_map[nid] = finalize_probe_result(
-                    node_by_id.get(nid, {"id": nid}),
-                    False,
-                    f"Test exception: {e}",
-                    0,
-                )
-                
+                ip, latency = future.result()
+                measurements[node["id"]] = ({"ip": ip}, latency)
+            except Exception as exc:
+                updates[node["id"]] = finalize_probe_result(node, False, str(exc), 0)
+
+    # A single batch per wave avoids hitting the IP provider's request limit.
+    if measurements:
+        vpn_utils.enrich_ip_info([info for info, _ in measurements.values()])
+        for nid, (info, latency) in measurements.items():
+            updates[nid] = finalize_probe_result(by_id[nid], True, "已验证隧道出口", latency, info)
+
     with lock:
-        current_nodes = read_json(NODES_FILE, [])
-        for n in current_nodes:
-            nid = n.get("id")
-            if nid in updated_nodes_map:
-                n.update(updated_nodes_map[nid])
-        sorted_nodes = sort_all_nodes(current_nodes)
-        write_json(NODES_FILE, sorted_nodes)
-        
-    return list(updated_nodes_map.values())
+        current = cached_nodes()
+        results = []
+        for node in current:
+            nid = node["id"]
+            if nid not in node_ids or nid not in by_id:
+                continue
+            if nid in updates and nid != active_openvpn_node_id:
+                if by_id[nid].get("config_hash") != node.get("config_hash"):
+                    continue
+                node.update(updates[nid])
+            elif nid != active_openvpn_node_id:
+                continue
+            results.append({k: v for k, v in node.items() if k != "config_text"})
+        if updates:
+            write_json(NODES_FILE, sort_all_nodes(current))
+    return results
+
 
 def auto_switch_node(attempt: int = 0) -> None:
     if attempt >= 3:
@@ -1737,12 +1800,9 @@ def auto_switch_node(attempt: int = 0) -> None:
     # Find the next best available node
     with lock:
         nodes = read_json(NODES_FILE, [])
-        candidates = [
-            n for n in nodes 
-            if n.get("probe_status") == "available" 
-            and not n.get("active")
-            and node_quality_allowed(n)
-        ]
+        blacklist = load_blacklist()
+        candidates = [n for n in nodes if node_ready(n) and not n.get("active")
+                      and not is_blacklisted(n, blacklist)]
         candidates.sort(
             key=lambda n: (
                 -parse_int(n.get("purity_score")),
@@ -1778,14 +1838,21 @@ def auto_switch_node(attempt: int = 0) -> None:
             write_json(NODES_FILE, nodes)
         set_state(active_openvpn_node_id="", last_check_message="没有可用的备选节点，已断开")
         
-        def bg_fetch_and_switch():
-            try:
-                maintain_valid_nodes(force=False)
-                auto_switch_node()
-            except Exception as e:
-                print(f"[自动切换后台补齐] 获取并测试节点失败: {e}", flush=True)
-        
-        threading.Thread(target=bg_fetch_and_switch, daemon=True).start()
+        if not maintenance_lock.locked():
+            collector_wakeup.set()
+
+
+def record_connection_result(node_id: str, message: str, info: dict[str, Any] | None = None) -> None:
+    # A connection can take tens of seconds. Merge into the latest catalog so
+    # it cannot overwrite probe results or a concurrent country refresh.
+    with lock:
+        nodes = cached_nodes()
+        for node in nodes:
+            node["active"] = node["id"] == active_openvpn_node_id
+            if node["id"] == node_id:
+                latency = parse_int((info or {}).get("latency_ms"))
+                node.update(finalize_probe_result(node, info is not None, message, latency, info))
+        write_json(NODES_FILE, sort_all_nodes(nodes))
 
 def connect_node(node_id: str) -> str:
     global active_openvpn_process, active_openvpn_node_id, is_connecting
@@ -1805,7 +1872,11 @@ def connect_node(node_id: str) -> str:
         node = dict(stored_node)
         
         set_state(active_node_latency="获取配置", last_check_message="正在准备并校验 OpenVPN 节点配置...")
-        config_text = ensure_node_config(node)
+        try:
+            config_text = ensure_node_config(node)
+        except Exception as exc:
+            record_connection_result(node_id, str(exc))
+            raise
 
         set_state(active_node_latency="清理连接", last_check_message="正在关闭与清理旧的 VPN 连接及网卡...")
         stop_active_openvpn()
@@ -1821,11 +1892,7 @@ def connect_node(node_id: str) -> str:
         set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
         ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
         if not ok or process is None:
-            node["probe_status"] = "unavailable"
-            node["probe_message"] = message
-            for item in nodes:
-                item["active"] = False
-            write_json(NODES_FILE, nodes)
+            record_connection_result(node_id, message)
             log_to_json("ERROR", "VPN", f"连接节点 {node_id} 失败: {message}")
             set_state(active_openvpn_node_id="", is_connecting=False, active_node_latency="无活动连接", last_check_message=f"连接失败: {message}")
             raise RuntimeError(message)
@@ -1851,33 +1918,10 @@ def connect_node(node_id: str) -> str:
         except Exception:
             pass
             
-        for item in nodes:
-            item["active"] = item.get("id") == node_id
-            if item["active"]:
-                item["probe_message"] = f"Active node. HTTP proxy: http://{LOCAL_PROXY_HOST}:{LOCAL_PROXY_PORT}"
-        write_json(NODES_FILE, nodes)
-
         set_state(last_check_message="Testing proxy egress IP and policy...")
         proxy_res = check_proxy_health()
         if proxy_res["ok"]:
-            for item in nodes:
-                if item.get("id") == node_id:
-                    item.update(
-                        {
-                            "owner": proxy_res.get("owner", item.get("owner", "")),
-                            "asn": proxy_res.get("asn", item.get("asn", "")),
-                            "as_name": proxy_res.get("as_name", item.get("as_name", "")),
-                            "quality": proxy_res.get("quality", item.get("quality", "")),
-                            "exit_ip": proxy_res.get("ip", item.get("exit_ip", "")),
-                            "location": proxy_res.get("location", item.get("location", "")),
-                            "ip_type": proxy_res.get("ip_type", item.get("ip_type", "")),
-                            "purity_score": proxy_res.get("purity_score", item.get("purity_score", 0)),
-                            "purity_status": proxy_res.get("purity_status", item.get("purity_status", "unknown")),
-                            "purity_reasons": proxy_res.get("purity_reasons", item.get("purity_reasons", [])),
-                            "probe_status": "available",
-                        }
-                    )
-            write_json(NODES_FILE, nodes)
+            record_connection_result(node_id, "已验证代理出口", proxy_res)
             set_state(
                 proxy_ok=True,
                 proxy_ip=proxy_res["ip"],
@@ -1892,13 +1936,8 @@ def connect_node(node_id: str) -> str:
         else:
             error_msg = proxy_res.get("error", "Proxy health check failed")
             mark_blacklisted(node, f"Post-connect proxy check failed: {error_msg}")
-            node["probe_status"] = "unavailable"
-            node["probe_message"] = error_msg
-            for item in nodes:
-                item["active"] = False
-                if item.get("id") == node_id:
-                    item.update({key: value for key, value in node.items() if key != "config_text"})
-            write_json(NODES_FILE, nodes)
+            stop_active_openvpn()
+            record_connection_result(node_id, error_msg)
             set_state(
                 proxy_ok=False,
                 proxy_ip=proxy_res.get("ip", "-"),
@@ -1912,7 +1951,6 @@ def connect_node(node_id: str) -> str:
                 active_openvpn_node_id="",
                 is_connecting=False,
             )
-            stop_active_openvpn()
             raise RuntimeError(error_msg)
         latency_str = f"{last_active_latency} ms" if last_active_latency > 0 else "检测超时"
         set_state(active_openvpn_node_id=node_id, is_connecting=False, last_check_message=f"Connected {node_id}", active_node_latency=latency_str)
@@ -1922,58 +1960,92 @@ def connect_node(node_id: str) -> str:
         with lock:
             is_connecting = False
 
-def probe_schedule_key(node: dict[str, Any], now: float | None = None) -> tuple[int, float, tuple[int, int, int, int]]:
-    current_time = now if now is not None else time.time()
-    status = str(node.get("probe_status") or "not_checked")
+def probe_schedule_key(node: dict[str, Any], now: float | None = None) -> tuple:
+    current_time = time.time() if now is None else now
+    status = node.get("probe_status") or "not_checked"
     try:
         last_probe = float(node.get("last_probe_at") or node.get("probed_at") or 0)
     except (TypeError, ValueError):
         last_probe = 0
-    age = current_time - last_probe if last_probe > 0 else float("inf")
-    if status == "not_checked" or last_probe <= 0:
-        rank = 0
-    elif status == "unavailable" and age >= INVALID_BACKOFF_SECONDS:
-        rank = 1
-    elif status == "available" and age >= PROBE_RECHECK_INTERVAL_SECONDS:
-        rank = 2
+    # Old builds rejected even the legitimate TLS trailer. Give those records
+    # a fresh attempt. Current failures have a different message and back off.
+    if status == "unavailable" and "profile hash mismatch: expected " in str(node.get("probe_message")):
+        last_probe = 0
+    age = current_time - last_probe
+    if status == "available":
+        # Pre-upgrade successes measured just the server IP. Verify them once.
+        verified = float(node.get("exit_verified_at") or 0)
+        rank = 0 if verified else 1
+        if verified and current_time - verified < PROBE_RECHECK_INTERVAL_SECONDS:
+            rank = 3
+    elif status == "unavailable" and last_probe:
+        failures = max(1, parse_int(node.get("consecutive_failures")))
+        delay = INVALID_BACKOFF_SECONDS * (2 ** min(3, failures - 1))
+        rank = 2 if age >= delay else 3
     else:
-        rank = 3
-    return rank, last_probe, clean_node_sort_key(node)
+        rank = 1
+    return (rank, last_probe, not node.get("upstream_fresh"), -parse_int(node.get("upstream_successes_7d")),
+            clean_node_sort_key(node))
 
-def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int) -> list[dict[str, Any]]:
-    pool = [node for node in nodes if not node.get("active")]
-    if not pool:
-        return []
-    if limit <= 0:
-        limit = len(pool)
 
-    buckets: dict[str, list[dict[str, Any]]] = {}
-    for node in pool:
-        source = node_source_name(node).casefold()
-        buckets.setdefault(source, []).append(node)
-    now = time.time()
+def node_country(node: dict[str, Any]) -> str:
+    raw = node.get("exit_country") or node.get("country") or node.get("country_short") or ""
+    return country_display_name(raw) or raw
+
+
+def balanced_slice(nodes: list[dict[str, Any]], limit: int, coverage: Counter,
+                   now: float) -> list[dict[str, Any]]:
+    # Select a country with the fewest exits first, then rotate its sources.
+    # Keep one sorted queue per pair so a large catalog need not be re-sorted.
+    buckets = defaultdict(list)
+    for node in nodes:
+        pair = (node_country(node), node_source_name(node).casefold())
+        buckets[pair].append(node)
     for bucket in buckets.values():
-        bucket.sort(key=lambda node: probe_schedule_key(node, now))
+        bucket.sort(key=lambda n: probe_schedule_key(n, now), reverse=True)
+    source_counts = Counter()
+    counts = coverage.copy()
+    selected = []
 
-    source_order = [source for source in SOURCE_PROBE_ORDER if source in buckets]
-    source_order.extend(source for source in buckets if source not in source_order)
-    selected: list[dict[str, Any]] = []
-    positions = {source: 0 for source in source_order}
-    while len(selected) < limit:
-        added = False
-        for source in source_order:
-            position = positions[source]
-            bucket = buckets[source]
-            if position >= len(bucket):
-                continue
-            selected.append(bucket[position])
-            positions[source] = position + 1
-            added = True
-            if len(selected) >= limit:
-                break
-        if not added:
-            break
+    def priority(pair: tuple[str, str]) -> tuple:
+        country, source = pair
+        node = buckets[pair][-1]
+        key = probe_schedule_key(node, now)
+        return (counts[country], not country, key[0], source_counts[source],
+                key[1], key[2], source_priority(node), key[3:])
+
+    while buckets and (limit <= 0 or len(selected) < limit):
+        pair = min(buckets, key=priority)
+        country, source = pair
+        node = buckets[pair].pop()
+        if not buckets[pair]:
+            del buckets[pair]
+        selected.append(node)
+        counts[country] += 1
+        source_counts[source] += 1
     return selected
+
+
+def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
+                           country_filter: str | None = None) -> list[dict[str, Any]]:
+    now = time.time()
+    exits = verified_exits(nodes, now)
+    coverage = Counter(exits.values())
+    pool = {}
+    for node in nodes:
+        if node.get("active") or hard_candidate_reject_reason(node):
+            continue
+        if country_filter and not country_matches(country_filter, node_country(node)):
+            continue
+        key = probe_schedule_key(node, now)
+        if key[0] == 3:
+            continue
+        # Don't spend a batch on multiple ports/protocols for the same host.
+        host = node.get("ip") or node.get("remote_host") or node["id"]
+        if host not in pool or key < probe_schedule_key(pool[host], now):
+            pool[host] = node
+    return balanced_slice(list(pool.values()), limit, coverage, now)
+
 
 def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
     now = time.time()
@@ -1992,140 +2064,147 @@ def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | Non
             "probe_successes", "probe_failures", "consecutive_failures",
             "last_success_at", "last_failure_at", "owner", "asn", "as_name",
             "location", "ip_type", "quality", "purity_score", "purity_status", "exit_ip",
-            "purity_reasons", "config_text",
+            "purity_reasons", "exit_country", "exit_verified_at",
         ):
             if key in previous:
                 merged[key] = previous.get(key)
+        if not merged.get("config_text") and previous.get("config_text"):
+            merged["config_text"] = previous["config_text"]
     merged["first_seen_at"] = previous.get("first_seen_at") or now
     merged["last_seen_at"] = now
     return merged
 
-def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None) -> str:
-    global active_openvpn_process, active_openvpn_node_id
-    ensure_dirs()
-    if country_filter:
-        set_state(last_check_at=time.time(), last_check_message=f"Fetching nodes for {country_filter}...")
-    if force:
-        with lock:
-            stop_active_openvpn()
-    elif not active_openvpn_running():
-        has_active_id = False
-        with lock:
-            if active_openvpn_node_id:
-                has_active_id = True
-                stop_active_openvpn()
-        if has_active_id:
-            print("[维护线程] 检测到当前 OpenVPN 进程已意外退出，准备自动切换节点", flush=True)
-            auto_switch_node()
+def merge_catalog(candidates: list[dict[str, Any]], current: list[dict[str, Any]],
+                  country_filter: str | None = None) -> list[dict[str, Any]]:
+    now = time.time()
+    blacklist = load_blacklist()
+    history = {node_endpoint_key(n): n for n in current}
+    merged = []
+    seen_ids = set()
+    seen_endpoints = set()
 
-    try:
-        candidates = fetch_candidates(country_filter)
-    except Exception as exc:
-        vpn_utils.check_and_fix_dns()
+    def add(node: dict[str, Any]) -> None:
+        endpoint = node_endpoint_key(node)
+        if node["id"] in seen_ids or not endpoint or endpoint in seen_endpoints:
+            return
+        if not node.get("active") and (is_blacklisted(node, blacklist) or hard_candidate_reject_reason(node)):
+            return
+        seen_ids.add(node["id"])
+        seen_endpoints.add(endpoint)
+        merged.append(node)
+
+    for node in current:
+        node["active"] = node["id"] == active_openvpn_node_id
+        if node["active"]:
+            add(node)
+    for candidate in candidates:
+        add(merge_node_history(candidate, history.get(node_endpoint_key(candidate))))
+    for node in current:
+        # A partial fetch says nothing about other countries. Also give verified
+        # servers a grace period when they briefly disappear from a source.
+        last_seen = float(node.get("last_seen_at") or node.get("fetched_at") or 0)
+        if (country_filter or not candidates or
+                (node.get("exit_verified_at") and now - last_seen < NODE_RETENTION_SECONDS)):
+            add(node)
+
+    if 0 < MAX_NODE_LIST < len(merged):
+        active = [n for n in merged if n.get("active")]
+        ready = [n for n in merged if not n.get("active") and node_ready(n, now)]
+        other = [n for n in merged if not n.get("active") and not node_ready(n, now)]
+        merged = active
+        for group in (ready, other):
+            slots = MAX_NODE_LIST - len(merged)
+            if slots <= 0:
+                break
+            counts = Counter(node_country(n) for n in merged)
+            merged.extend(balanced_slice(group, slots, counts, now))
+
+    for node in merged:
+        content = node.pop("config_text", "")
+        if content:
+            path = Path(node["config_file"])
+            try:
+                if not path.exists() or path.read_bytes() != content.encode("utf-8"):
+                    write_private_config(path, content)
+            except OSError as exc:
+                node.update(finalize_probe_result(node, False, f"配置写入失败 {exc}", 0))
+    return merged
+
+
+def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None,
+                          refresh: bool = True) -> str:
+    ensure_dirs()
+    if active_openvpn_node_id and not active_openvpn_running() and not is_connecting:
+        failed_id = active_openvpn_node_id
+        stop_active_openvpn()
+        record_connection_result(failed_id, "OpenVPN 进程已退出")
+
+    candidates = []
+    if refresh or force or country_filter:
         try:
             candidates = fetch_candidates(country_filter)
-        except Exception as exc2:
-            set_state(last_fetch_at=time.time(), last_fetch_status="error", last_fetch_message=str(exc2))
-            candidates = []
-
-    if not candidates:
-        return "没有拉取到新节点"
+            if not country_filter and candidates:
+                set_state(last_full_fetch_at=time.time())
+        except Exception as exc:
+            set_state(last_fetch_at=time.time(), last_fetch_status="error", last_fetch_message=str(exc))
 
     with lock:
-        current_nodes = read_json(NODES_FILE, [])
-        history_by_endpoint = {
-            key: node
-            for node in current_nodes
-            if (key := node_endpoint_key(node))
-        }
-        active_node = None
-        if active_openvpn_node_id:
-            active_node = next((n for n in current_nodes if n.get("id") == active_openvpn_node_id), None)
-            
-        merged: list[dict[str, Any]] = []
-        seen_ids: set[str] = set()
-        seen_endpoints: set[str] = set()
-        
-        if active_node:
-            merged.append(active_node)
-            seen_ids.add(active_node["id"])
-            if endpoint := node_endpoint_key(active_node):
-                seen_endpoints.add(endpoint)
-            
-        for cand in candidates:
-            endpoint = node_endpoint_key(cand)
-            if cand["id"] in seen_ids or (endpoint and endpoint in seen_endpoints):
-                continue
-            cand = merge_node_history(cand, history_by_endpoint.get(endpoint))
-            merged.append(cand)
-            seen_ids.add(cand["id"])
-            if endpoint:
-                seen_endpoints.add(endpoint)
-                
-        if MAX_NODE_LIST > 0 and len(merged) > MAX_NODE_LIST:
-            merged = merged[:MAX_NODE_LIST]
-            
-        for n in merged:
-            config_path = Path(n["config_file"])
-            if n.get("config_text") and not config_path.exists():
-                try:
-                    write_private_config(config_path, n["config_text"])
-                except Exception:
-                    pass
-            n.pop("config_text", None)
-                    
-        write_json(NODES_FILE, merged)
+        current = merge_catalog(candidates, cached_nodes(), country_filter)
+        write_json(NODES_FILE, sort_all_nodes(current))
 
-    # Probe a bounded, source-balanced slice on each maintenance cycle.
-    with lock:
-        current_nodes = read_json(NODES_FILE, [])
-        to_test = select_nodes_for_probe(current_nodes, MAINTENANCE_PROBE_NODES)
-        to_test_ids = [n["id"] for n in to_test]
-        
-    print(f"[维护线程] 正在检测来源均衡的 {len(to_test_ids)} 个节点: {to_test_ids}", flush=True)
-    test_multiple_nodes(to_test_ids)
-    
-    with lock:
-        merged = read_json(NODES_FILE, [])
-        if not active_openvpn_running():
-            available_candidates = [n for n in merged if node_quality_allowed(n)]
-            if available_candidates:
-                auto_switch_node()
+    def connect_if_needed(nodes: list[dict[str, Any]]) -> None:
+        if not active_openvpn_running() and not is_connecting and any(node_ready(n) for n in nodes):
+            auto_switch_node()
 
-    available_nodes_count = len(
-        [n for n in merged if n.get("probe_status") == "available"]
-    )
-    valid_nodes_count = len([n for n in merged if node_quality_allowed(n)])
-    message = f"Fetched {len(candidates)} nodes. Tested {len(to_test_ids)} source-balanced nodes."
-    if country_filter:
-        message = f"Fetched {len(candidates)} nodes for {country_filter}. Tested {len(to_test_ids)} source-balanced nodes."
-    set_state(
-        last_check_at=time.time(),
-        last_check_message=message,
-        active_openvpn_node_id=active_openvpn_node_id,
-        valid_nodes=valid_nodes_count,
-        available_nodes=available_nodes_count,
-    )
+    connect_if_needed(current)
+    current = cached_nodes()
+    selected = select_nodes_for_probe(current, MAINTENANCE_PROBE_NODES, country_filter)
+    batch_size = MAX_TEST_NODES if MAX_TEST_NODES > 0 else max(1, len(selected))
+    tested = 0
+    for offset in range(0, len(selected), batch_size):
+        batch = selected[offset:offset + batch_size]
+        set_state(last_check_message=f"正在检测{country_filter or ''}节点，已完成 {tested} / {len(selected)}")
+        results = test_multiple_nodes([n["id"] for n in batch])
+        tested += len(results)
+        current = cached_nodes()
+        connect_if_needed(current)
+        if not country_filter and not needs_refill(cached_nodes()):
+            break
+
+    stats = pool_stats(cached_nodes())
+    message = (f"{country_filter or '全部地区'}本轮检测 {tested} 个节点，"
+               f"全池 {stats['valid_nodes']} 个独立纯净出口，覆盖 {stats['valid_countries']} 个地区")
+    set_state(last_check_at=time.time(), last_check_message=message)
+    log_to_json("INFO", "Main", message)
     return message
 
-def maintain_valid_nodes(force: bool = False, country_filter: str | None = None) -> str:
+
+def maintain_valid_nodes(force: bool = False, country_filter: str | None = None,
+                         refresh: bool = True) -> str:
     if is_connecting:
         return "节点连接正在进行，跳过本轮维护"
     if not maintenance_lock.acquire(blocking=False):
         return "节点维护任务已在运行"
     try:
-        return _maintain_valid_nodes(force=force, country_filter=country_filter)
+        return _maintain_valid_nodes(force=force, country_filter=country_filter, refresh=refresh)
     finally:
         maintenance_lock.release()
 
 
 def collector_loop() -> None:
     while True:
+        delay = CHECK_INTERVAL_SECONDS
         try:
-            maintain_valid_nodes(force=False)
+            last_fetch = read_json(STATE_FILE, {}).get("last_full_fetch_at", 0)
+            refresh = time.time() - last_fetch >= FETCH_INTERVAL_SECONDS or not cached_nodes()
+            maintain_valid_nodes(refresh=refresh)
+            if needs_refill(cached_nodes()):
+                delay = min(delay, REFILL_INTERVAL_SECONDS)
         except Exception as exc:
             set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
-        time.sleep(CHECK_INTERVAL_SECONDS)
+        collector_wakeup.wait(max(1, delay))
+        collector_wakeup.clear()
+
 
 LOGIN_HTML = r"""<!DOCTYPE html>
 <html lang="zh-CN">
@@ -2466,6 +2545,7 @@ INDEX_HTML = r"""<!doctype html>
       color: var(--text-secondary);
       margin-top: 4px;
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 8px;
     }
@@ -3067,8 +3147,13 @@ INDEX_HTML = r"""<!doctype html>
   </section>
 
   <section class="toolbar">
-    <select id="country_filter">
-      <option value="">所有国家</option>
+    <strong id="pool_summary" aria-live="polite">正在统计纯净出口…</strong>
+    <select id="pool_filter" aria-label="节点范围">
+      <option value="">全部节点</option>
+      <option value="verified">仅看纯净出口（去重）</option>
+    </select>
+    <select id="country_filter" aria-label="地区">
+      <option value="">全部地区</option>
     </select>
     <input id="search" placeholder="输入国家、位置、IP、ASN、运营主体等过滤节点..." />
     <button id="btn_batch_test" class="btn-primary" style="height: 42px; padding: 0 20px; font-weight: 600; background: var(--primary-gradient);">
@@ -3216,96 +3301,8 @@ const displaySource = n => {
   return source === "PublicVPNList" && upstream ? `${source} / ${upstream}` : source;
 };
 
-const translateCountry = c => {
-  const dict = {
-    "Japan": "日本",
-    "Korea Republic of": "韩国",
-    "Korea": "韩国",
-    "Republic of Korea": "韩国",
-    "Thailand": "泰国",
-    "United States": "美国",
-    "United Kingdom": "英国",
-    "Russian Federation": "俄罗斯",
-    "Russian": "俄罗斯",
-    "Viet Nam": "越南",
-    "Vietnam": "越南",
-    "China": "中国",
-    "Taiwan": "台湾",
-    "Taiwan Province of China": "台湾",
-    "Hong Kong": "香港",
-    "Singapore": "新加坡",
-    "Malaysia": "马来西亚",
-    "Indonesia": "印度尼西亚",
-    "India": "印度",
-    "Philippines": "菲律宾",
-    "Australia": "澳大利亚",
-    "New Zealand": "新西兰",
-    "Canada": "加拿大",
-    "Ukraine": "乌克兰",
-    "France": "法国",
-    "Germany": "德国",
-    "Netherlands": "荷兰",
-    "Sweden": "瑞典",
-    "Norway": "挪威",
-    "Spain": "西班牙",
-    "Turkey": "土耳其",
-    "South Africa": "南非",
-    "Brazil": "巴西",
-    "Argentina": "阿根廷",
-    "Chile": "智利",
-    "Mexico": "墨西哥",
-    "Egypt": "埃及",
-    "Romania": "罗马尼亚",
-    "Poland": "波兰",
-    "Kazakhstan": "哈萨克斯坦",
-    "Georgia": "格鲁吉亚",
-    "Mongolia": "蒙古",
-    "Saudi Arabia": "沙特阿拉伯",
-    "Iran": "伊朗",
-    "Iraq": "伊拉克",
-    "Colombia": "哥伦比亚",
-    "Cambodia": "柬埔寨",
-    "Ireland": "爱尔兰",
-    "Italy": "意大利",
-    "Switzerland": "瑞士",
-    "Belgium": "比利时",
-    "Austria": "奥地利",
-    "Denmark": "丹麦",
-    "Finland": "芬兰",
-    "Portugal": "葡萄牙",
-    "Greece": "希腊",
-    "Czech Republic": "捷克",
-    "Hungary": "匈牙利",
-    "Israel": "以色列",
-    "United Arab Emirates": "阿联酋",
-    "UAE": "阿联酋",
-    "Macao": "澳门",
-    "Macau": "澳门",
-    "Iceland": "冰岛",
-    "Luxembourg": "卢森堡",
-    "Belarus": "白俄罗斯",
-    "Peru": "秘鲁",
-    "South Korea": "韩国",
-    "USA": "美国",
-    "US": "美国",
-    "UK": "英国",
-    "Czechia": "捷克",
-    "Moldova": "摩尔多瓦",
-    "Serbia": "塞尔维亚",
-    "Slovakia": "斯洛伐克",
-    "Slovenia": "斯洛文尼亚",
-    "Croatia": "克罗地亚",
-    "Bulgaria": "保加利亚",
-    "Lithuania": "立陶宛",
-    "Latvia": "拉脱维亚",
-    "Estonia": "爱沙尼亚"
-  };
-  return dict[c] || c || "-";
-};
-
+const nodeCountry = n => n.exit_country || n.country || n.country_short || "";
 let sourceCountryOptions = [];
-
-const isChineseCountryName = c => /[\u4e00-\u9fff]/.test(String(c || ""));
 
 const translateStatus = s => {
   const dict = {"available": "可用", "unavailable": "不可用", "not_checked": "待检测"};
@@ -3322,43 +3319,37 @@ function getLatencyClass(ms) {
 function updateCountryFilter() {
   const select = $("country_filter");
   const selectedValue = select.value;
-  const countrySet = new Set(sourceCountryOptions.map(translateCountry).filter(isChineseCountryName));
-  nodes.map(n => translateCountry(n.country)).filter(isChineseCountryName).forEach(c => countrySet.add(c));
-  const countries = Array.from(countrySet).sort();
-  
-  const currentOptions = Array.from(select.options).map(o => o.value).filter(Boolean);
-  if (JSON.stringify(countries) === JSON.stringify(currentOptions)) {
-    return;
-  }
-  
-  select.innerHTML = '<option value="">所有国家</option>' + 
-    countries.map(c => `<option value="${esc(c)}">${esc(c)}</option>`).join("");
-  
-  if (countries.includes(selectedValue)) {
-    select.value = selectedValue;
-  } else {
-    select.value = "";
-  }
+  const counts = state.valid_by_country || {};
+  const countries = [...new Set([...sourceCountryOptions, ...nodes.map(nodeCountry)].filter(Boolean))];
+  countries.sort((a, b) => (counts[b] || 0) - (counts[a] || 0) || a.localeCompare(b, "zh-CN"));
+  select.innerHTML = '<option value="">全部地区</option>' + countries.map(c => {
+    const count = counts[c] ? ` · ${Number(counts[c])} 个纯净出口` : "";
+    return `<option value="${esc(c)}">${esc(c)}${count}</option>`;
+  }).join("");
+  select.value = countries.includes(selectedValue) ? selectedValue : "";
+  $("pool_summary").textContent = `${state.valid_nodes || 0} 个独立纯净出口 · ${state.valid_countries || 0} 个地区`;
 }
 
 function getFilteredNodes() {
   const q = $("search").value.toLowerCase();
   const selectedCountry = $("country_filter").value;
+  const pureOnly = $("pool_filter").value === "verified";
+  const seen = new Set();
   return nodes.filter(n => {
-    if (selectedCountry && translateCountry(n.country) !== selectedCountry) {
-      return false;
-    }
+    if (selectedCountry && nodeCountry(n) !== selectedCountry) return false;
+    if (pureOnly && (!n.ready || seen.has(n.exit_ip))) return false;
     const searchStr = [
-      n.country, n.country_short, n.ip, n.remote_host, n.proto,
+      n.country, n.country_short, n.exit_country, n.exit_ip, n.ip, n.remote_host, n.proto,
       displaySource(n), displayQuality(n), translateIpType(n.ip_type), n.purity_status, n.location, n.owner, n.as_name
     ].join(" ").toLowerCase();
-    return searchStr.includes(q);
+    if (!searchStr.includes(q)) return false;
+    seen.add(n.exit_ip);
+    return true;
   });
 }
 
 function countNodesForCountry(country) {
-  if (!country) return nodes.length;
-  return nodes.filter(n => translateCountry(n.country) === country).length;
+  return nodes.filter(n => nodeCountry(n) === country).length;
 }
 
 function stopCountryRefreshPolling() {
@@ -3382,6 +3373,8 @@ function startCountryRefreshPolling(country) {
 
 function stableSortNodes() {
   nodes.sort((a, b) => {
+    const statusRank = n => n.active ? 0 : n.ready ? 1 : n.probe_status === "unavailable" ? 3 : 2;
+    if (statusRank(a) !== statusRank(b)) return statusRank(a) - statusRank(b);
     const typeRank = n => ["residential", "mobile"].includes((n.ip_type || "").toLowerCase()) ? 0 : 1;
     const sessionRank = n => Number.isFinite(Number(n.sessions)) ? Number(n.sessions) : 999999;
     const latencyRank = n => Number(n.latency_ms || n.ping || 999999);
@@ -3429,7 +3422,7 @@ function render(){
   } else if (activeNode) {
     const latencyClass = getLatencyClass(activeNode.latency_ms);
     const latencyText = activeNode.latency_ms ? `<span class="latency-val ${latencyClass}">${activeNode.latency_ms} ms</span>` : "-";
-    const displayLocation = activeNode.location || translateCountry(activeNode.country) || "-";
+    const displayLocation = activeNode.location || nodeCountry(activeNode) || "-";
     activeCardContainer.innerHTML = `
       <div class="active-card">
         <div class="active-card-info">
@@ -3439,7 +3432,7 @@ function render(){
           <div class="active-card-details">
             <div class="active-card-title">
               <span class="badge available"><span class="badge-pulse"></span>已连接</span>
-              <strong>${esc(translateCountry(activeNode.country))} 节点</strong>
+              <strong>${esc(nodeCountry(activeNode))} 节点</strong>
             </div>
             <div class="active-card-value mono" style="font-size: 20px; margin-top: 2px;">
               ${esc(activeNode.ip || activeNode.remote_host)}:${activeNode.remote_port || ""}
@@ -3482,7 +3475,7 @@ function render(){
   const shown = getFilteredNodes();
   
   const statusMessage = state.last_check_message || "";
-  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(translateCountry(activeNode.country))} (${activeNode.id})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
+  const activeNodeInfo = activeNode ? `<span class="badge available" style="margin-left:8px; padding:2px 8px;">${esc(nodeCountry(activeNode))} (${esc(activeNode.id)})</span>` : `<span class="badge unavailable" style="margin-left:8px; padding:2px 8px;">无</span>`;
   const proxyInfo = state.proxy_ok ? ` | 出口：${esc(state.proxy_ip || "-")} ${state.proxy_latency_ms ? `(${state.proxy_latency_ms} ms)` : ""}` : "";
   $("status").innerHTML=`<span class="status-dot"></span>本地代理：http://127.0.0.1:8317 | 活动节点：${activeNodeInfo}${proxyInfo} | 状态：${esc(statusMessage)}`;
 
@@ -3507,7 +3500,7 @@ function render(){
       const badgeText = isCurrentlyActive ? '<span class="badge-pulse"></span>已连接' : translateStatus(n.probe_status);
       const latencyClass = getLatencyClass(n.latency_ms);
       const latencyText = n.latency_ms ? `<span class="latency-val ${latencyClass}">${n.latency_ms} ms</span>` : "-";
-      const displayLocation = n.location || translateCountry(n.country) || "-";
+      const displayLocation = n.location || nodeCountry(n) || "-";
       
       const isTesting = testingNodeIds.has(n.id);
       const testSpinner = `<svg style="animation: spin 1s linear infinite; width: 12px; height: 12px; display: inline-block; margin-right: 4px; vertical-align: middle;" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3"><circle cx="12" cy="12" r="10" stroke="currentColor" stroke-opacity="0.2" fill="none"></circle><path d="M4 12a8 8 0 018-8" stroke="currentColor" fill="none"></path></svg>`;
@@ -3524,7 +3517,7 @@ function render(){
         <td><span class="badge ${badgeClass}">${badgeText}</span></td>
         <td>${latencyText}</td>
         <td><span class="badge not_checked">${esc(displaySource(n))}</span></td>
-        <td class="mono">${esc(n.ip||n.remote_host)}:${n.remote_port||""}</td>
+        <td class="mono">${esc(n.ip||n.remote_host)}:${n.remote_port||""}${n.ready ? `<br><small>出口 ${esc(n.exit_ip)}</small>` : ""}</td>
         <td>${esc(displayLocation)}</td>
         <td class="mono" style="font-size:12px; color:var(--text-secondary);">${esc(n.asn||"-")}</td>
         <td>${esc(n.owner||n.as_name||"-")}</td>
@@ -3581,10 +3574,7 @@ async function testNode(btn, id, event){
     });
     const result = await response.json();
     if (result.ok && result.node) {
-      const idx = nodes.findIndex(n => n.id === id);
-      if (idx !== -1) {
-        nodes[idx] = result.node;
-      }
+      await load();
     }
   } catch (e) {
   } finally {
@@ -3692,32 +3682,20 @@ $("btn_batch_test").onclick = async () => {
   pageNodes.forEach(n => testingNodeIds.add(n.id));
   render();
   
-  const testPromises = pageNodes.map(async (n) => {
-    const id = n.id;
-    try {
-      const response = await fetch("./api/test_node", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ id })
-      });
-      const result = await response.json();
-      if (result.ok && result.node) {
-        const idx = nodes.findIndex(item => item.id === id);
-        if (idx !== -1) {
-          nodes[idx] = result.node;
-        }
-      }
-    } catch (e) {
-    } finally {
-      testingNodeIds.delete(id);
-      render();
-    }
-  });
-  
   try {
-    await Promise.all(testPromises);
-  } catch (e) {
+    const response = await fetch("./api/test_nodes", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({ids: pageNodes.map(n => n.id)})
+    });
+    const result = await response.json();
+    if (!result.ok) throw new Error(result.error || "检测失败");
+    await load();
+  } catch (err) {
+    alert(err.message);
   } finally {
+    pageNodes.forEach(n => testingNodeIds.delete(n.id));
+    render();
     btn.disabled = false;
     btn.innerHTML = `<svg xmlns="http://www.w3.org/2000/svg" style="width:16px; height:16px;" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2"><path stroke-linecap="round" stroke-linejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" /></svg> 批量测试本页`;
   }
@@ -3753,12 +3731,13 @@ async function loadCountryOptions(){
 }
 
 $("search").oninput=()=>{ currentPage = 1; render(); };
+$("pool_filter").onchange=()=>{ currentPage = 1; render(); };
 $("country_filter").onchange=async()=>{
   currentPage = 1;
   const country = $("country_filter").value;
   stopCountryRefreshPolling();
   render();
-  if (!country) return;
+  if (!country || (state.valid_by_country || {})[country]) return;
   state.last_check_message = `Fetching nodes for ${country}...`;
   render();
   try {
@@ -3912,99 +3891,40 @@ setInterval(async () => {
 </body></html>"""
 
 def check_proxy_health() -> dict[str, Any]:
-    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    s.settimeout(1.5)
-    try:
-        s.connect(("127.0.0.1", LOCAL_PROXY_PORT))
-        s.close()
-    except Exception as e:
-        return {"ok": False, "error": f"Proxy service is not listening on {LOCAL_PROXY_PORT}: {e}"}
-
-    tun_path = Path("/sys/class/net/tun0")
-    if sys.platform.startswith("linux") and not tun_path.exists():
+    if sys.platform.startswith("linux") and not Path("/sys/class/net/tun0").exists():
         return {"ok": False, "error": "VPN interface tun0 is not active."}
+    try:
+        ip, latency = measure_exit_ip()
+        info = enrich_exit_ip(ip)
+    except Exception as exc:
+        return {"ok": False, "error": f"Proxy egress test failed: {exc}"}
+    info["latency_ms"] = latency
+    info["ok"] = node_quality_allowed(info)
+    if not info["ok"]:
+        reasons = ", ".join(info.get("purity_reasons") or []) or "quality_policy"
+        info["error"] = f"Exit IP quality rejected: {reasons}. Minimum purity score: {MIN_PURITY_SCORE}"
+    return info
 
-    def curl_exit_ip(url: str) -> tuple[str, int] | None:
-        cmd = [
-            "curl",
-            "-4",
-            "-s",
-            "-w",
-            "\n%{time_total} %{http_code}",
-            "-x",
-            f"socks5h://127.0.0.1:{LOCAL_PROXY_PORT}",
-            url,
-            "--max-time",
-            "5",
-        ]
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=6)
-        if res.returncode != 0:
-            return None
-        lines = res.stdout.strip().splitlines()
-        if len(lines) < 2:
-            return None
-        ip = lines[0].strip()
-        parts = lines[1].strip().split()
-        if len(parts) != 2:
-            return None
-        total_time, http_code = parts
-        if http_code != "200" or not ip:
-            return None
-        return ip, int(float(total_time) * 1000)
-
-    last_error = ""
-    for url in ("http://ip.sb", "http://api.ipify.org"):
-        try:
-            result = curl_exit_ip(url)
-            if not result:
-                continue
-            ip, latency = result
-            exit_info = enrich_exit_ip(ip)
-            ip_type = exit_info.get("ip_type", "normal")
-            if not node_quality_allowed(exit_info):
-                reasons = ", ".join(exit_info.get("purity_reasons") or []) or "quality_policy"
-                return {
-                    "ok": False,
-                    "ip": ip,
-                    "ip_type": ip_type,
-                    "asn": exit_info.get("asn", ""),
-                    "as_name": exit_info.get("as_name", ""),
-                    "quality": exit_info.get("quality", ""),
-                    "purity_score": exit_info.get("purity_score", 0),
-                    "purity_status": exit_info.get("purity_status", "unknown"),
-                    "purity_reasons": exit_info.get("purity_reasons", []),
-                    "location": exit_info.get("location", ""),
-                    "owner": exit_info.get("owner", ""),
-                    "error": f"Exit IP quality rejected: {reasons}. Minimum purity score: {MIN_PURITY_SCORE}",
-                }
-            return {
-                "ok": True,
-                "ip": ip,
-                "latency_ms": latency,
-                "ip_type": ip_type,
-                "asn": exit_info.get("asn", ""),
-                "as_name": exit_info.get("as_name", ""),
-                "quality": exit_info.get("quality", ""),
-                "purity_score": exit_info.get("purity_score", 0),
-                "purity_status": exit_info.get("purity_status", "unknown"),
-                "purity_reasons": exit_info.get("purity_reasons", []),
-                "location": exit_info.get("location", ""),
-                "owner": exit_info.get("owner", ""),
-            }
-        except Exception as e:
-            last_error = str(e)
-    return {"ok": False, "error": f"Proxy egress test failed: {last_error or 'no valid response'}"}
 
 def background_proxy_checker() -> None:
     time.sleep(2)
+    last_record = None
+    last_record_at = 0.0
     while True:
         try:
             if is_connecting:
                 time.sleep(5)
                 continue
 
+            checked_id = active_openvpn_node_id
             res = check_proxy_health()
+            if checked_id != active_openvpn_node_id or is_connecting:
+                continue
             if res["ok"]:
+                identity = (checked_id, res["ip"], res.get("exit_country"), res.get("purity_score"))
+                if checked_id and (identity != last_record or time.time() - last_record_at >= min(300, PROBE_RECHECK_INTERVAL_SECONDS / 2)):
+                    record_connection_result(checked_id, "已验证代理出口", res)
+                    last_record, last_record_at = identity, time.time()
                 set_state(
                     proxy_ok=True,
                     proxy_ip=res["ip"],
@@ -4041,7 +3961,7 @@ def background_proxy_checker() -> None:
                         active_node = next((n for n in nodes if n.get("id") == active_openvpn_node_id), None)
                         if active_node:
                             mark_blacklisted(active_node, f"代理连通性检测失败: {error_msg}")
-                            active_node["probe_status"] = "unavailable"
+                            active_node.update(finalize_probe_result(active_node, False, error_msg, 0))
                             write_json(NODES_FILE, nodes)
                     
                     auto_switch_node()
@@ -4158,6 +4078,9 @@ class Handler(BaseHTTPRequestHandler):
                 for n in nodes:
                     stripped = n.copy() if isinstance(n, dict) else {"id": str(n)}
                     stripped.pop("config_text", None)
+                    stripped["ready"] = node_ready(stripped)
+                    if stripped.get("probe_status") == "available" and not stripped["ready"]:
+                        stripped["probe_status"] = "not_checked"
                     stripped["active"] = bool(active_openvpn_node_id and stripped.get("id") == active_openvpn_node_id)
                     if stripped["active"] and last_active_latency > 0:
                         stripped["latency_ms"] = last_active_latency
@@ -4426,6 +4349,7 @@ def main() -> None:
             "publicvpnlist_limit": PUBLICVPNLIST_LIMIT,
             "publicvpnlist_filter_candidates": PUBLICVPNLIST_FILTER_CANDIDATES,
             "publicvpnlist_max_config_bytes": PUBLICVPNLIST_MAX_CONFIG_BYTES,
+            "publicvpnlist_max_country_pages": PUBLICVPNLIST_MAX_COUNTRY_PAGES,
             "max_node_list": MAX_NODE_LIST,
             "max_test_nodes": MAX_TEST_NODES,
             "max_test_workers": MAX_TEST_WORKERS,
