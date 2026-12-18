@@ -29,11 +29,48 @@ class NodeQualityTests(unittest.TestCase):
         nodes = [{"ip": row["query"]} for row in rows]
         with patch.object(manager.vpn_utils, "load_ip_cache", return_value={}), \
              patch.object(manager.vpn_utils, "save_ip_cache"), \
+             patch.object(manager.vpn_utils, "fetch_ipwhois_info", return_value=None), \
              patch.object(manager.urllib.request, "urlopen", return_value=data):
             manager.vpn_utils.enrich_ip_info(nodes)
         self.assertEqual(nodes[0]["exit_country"], "澳大利亚")
         self.assertEqual(nodes[0]["ip_type"], "residential")
         self.assertNotIn("ip_type", nodes[1])
+
+    def test_ipwhois_fallback_is_used_when_primary_batch_misses(self):
+        class Response:
+            def __init__(self, payload=b"", error=None):
+                self.payload = payload
+                self.error = error
+
+            def __enter__(self):
+                if self.error:
+                    raise self.error
+                return self
+
+            def __exit__(self, *args):
+                return None
+
+            def read(self):
+                return self.payload
+
+        fallback = Response(json.dumps({
+            "success": True,
+            "country": "Canada",
+            "country_code": "CA",
+            "region": "Ontario",
+            "city": "Toronto",
+            "connection": {"org": "Example ISP", "asn": "AS64500", "isp": "Example ISP"},
+            "security": {"proxy": False, "vpn": False, "tor": False, "hosting": False},
+        }).encode())
+        nodes = [{"ip": "198.51.100.7"}]
+        with patch.object(manager.vpn_utils, "load_ip_cache", return_value={}), \
+             patch.object(manager.vpn_utils, "save_ip_cache"), \
+             patch.object(manager.vpn_utils, "IP_INFO_FALLBACK_WORKERS", 1), \
+             patch.object(manager.vpn_utils.urllib.request, "urlopen", side_effect=[Response(error=RuntimeError("ip-api unavailable")), fallback]):
+            manager.vpn_utils.enrich_ip_info(nodes)
+        self.assertEqual(nodes[0]["exit_country"], "加拿大")
+        self.assertEqual(nodes[0]["ip_type"], "residential")
+        self.assertEqual(nodes[0]["ip_info_source"], "ipwho.is")
 
     def test_residential_ip_passes_purity_policy(self) -> None:
         node = manager.apply_purity_score(

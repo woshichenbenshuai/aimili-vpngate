@@ -388,6 +388,8 @@ def get_state() -> dict[str, Any]:
     state.setdefault("publicvpnlist_filter_candidates", PUBLICVPNLIST_FILTER_CANDIDATES)
     state.setdefault("publicvpnlist_max_config_bytes", PUBLICVPNLIST_MAX_CONFIG_BYTES)
     state.setdefault("publicvpnlist_max_country_pages", PUBLICVPNLIST_MAX_COUNTRY_PAGES)
+    state.setdefault("ip_info_fallback_url", vpn_utils.IP_INFO_FALLBACK_URL)
+    state.setdefault("ip_info_fallback_workers", vpn_utils.IP_INFO_FALLBACK_WORKERS)
     state.setdefault("max_node_list", MAX_NODE_LIST)
     state.setdefault("max_test_nodes", MAX_TEST_NODES)
     state.setdefault("max_test_workers", MAX_TEST_WORKERS)
@@ -4363,6 +4365,8 @@ def main() -> None:
             "publicvpnlist_filter_candidates": PUBLICVPNLIST_FILTER_CANDIDATES,
             "publicvpnlist_max_config_bytes": PUBLICVPNLIST_MAX_CONFIG_BYTES,
             "publicvpnlist_max_country_pages": PUBLICVPNLIST_MAX_COUNTRY_PAGES,
+            "ip_info_fallback_url": vpn_utils.IP_INFO_FALLBACK_URL,
+            "ip_info_fallback_workers": vpn_utils.IP_INFO_FALLBACK_WORKERS,
             "max_node_list": MAX_NODE_LIST,
             "max_test_nodes": MAX_TEST_NODES,
             "max_test_workers": MAX_TEST_WORKERS,

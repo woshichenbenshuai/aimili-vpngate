@@ -9,6 +9,7 @@ import time
 import urllib.parse
 import urllib.request
 import threading
+import concurrent.futures
 from pathlib import Path
 from typing import Any
 
@@ -19,6 +20,8 @@ DATA_DIR = (
     else ROOT_DIR / "vpngate_data"
 )
 IP_CACHE_FILE = DATA_DIR / "ip_cache.json"
+IP_INFO_FALLBACK_URL = os.environ.get("IP_INFO_FALLBACK_URL", "https://ipwho.is/{ip}")
+IP_INFO_FALLBACK_WORKERS = max(1, int(os.environ.get("IP_INFO_FALLBACK_WORKERS", "4")))
 
 ip_cache_lock = threading.RLock()
 
@@ -359,6 +362,47 @@ def save_ip_cache(cache: dict[str, dict[str, Any]]) -> None:
         except Exception:
             pass
 
+
+def fetch_ipwhois_info(ip: str) -> dict[str, Any] | None:
+    """Use a second IP intelligence channel only when the batch lookup misses."""
+    try:
+        url = IP_INFO_FALLBACK_URL.format(ip=urllib.parse.quote(ip, safe=""))
+        request = urllib.request.Request(
+            url,
+            headers={"Accept": "application/json", "User-Agent": "vpngate-manager/2.2"},
+        )
+        with urllib.request.urlopen(request, timeout=10) as response:
+            item = json.loads(response.read().decode("utf-8", errors="replace"))
+        security = item.get("security")
+        connection = item.get("connection") or {}
+        if item.get("success") is not True or not isinstance(security, dict):
+            return None
+        if not all(isinstance(security.get(key), bool) for key in ("proxy", "vpn", "tor", "hosting")):
+            return None
+
+        proxy = bool(security.get("proxy") or security.get("vpn") or security.get("tor"))
+        hosting = bool(security.get("hosting"))
+        ip_type = "proxy" if proxy else "hosting" if hosting else "residential"
+        quality = "proxy" if proxy else "datacenter" if hosting else "normal"
+        country_code = str(item.get("country_code") or "").upper()
+        country = COUNTRY_CODES.get(country_code) or str(item.get("country") or "")
+        location = " ".join(
+            part for part in (country, item.get("region"), item.get("city")) if part
+        )
+        return {
+            "owner": connection.get("org") or connection.get("isp") or "",
+            "asn": connection.get("asn") or "",
+            "as_name": connection.get("org") or "",
+            "location": location,
+            "exit_country": country,
+            "ip_type": ip_type,
+            "quality": quality,
+            "ip_info_source": "ipwho.is",
+        }
+    except Exception as exc:
+        print(f"[enrich_ip_info] fallback lookup failed for {ip}: {exc}", flush=True)
+        return None
+
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     # 1. Read cache thread-safely
     with ip_cache_lock:
@@ -435,6 +479,22 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                     }
         except Exception as e:
             print(f"[enrich_ip_info] Query failed: {e}", flush=True)
+
+    missing_ips = [ip for ip in ips_to_query if ip not in new_entries]
+    if missing_ips:
+        with concurrent.futures.ThreadPoolExecutor(
+            max_workers=min(IP_INFO_FALLBACK_WORKERS, len(missing_ips))
+        ) as executor:
+            futures = {executor.submit(fetch_ipwhois_info, ip): ip for ip in missing_ips}
+            for future in concurrent.futures.as_completed(futures):
+                ip = futures[future]
+                try:
+                    info = future.result()
+                except Exception:
+                    info = None
+                if info:
+                    info["cached_at"] = now
+                    new_entries[ip] = info
 
     if not new_entries:
         return
