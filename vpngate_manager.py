@@ -1353,11 +1353,13 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
                     rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
                     continue
                 reject_reason = clean_candidate_reject_reason(node)
-                # Keep the only candidate for a rare country in the probe
-                # pool. Advertised sessions or speed are stale signals there
-                # and the tunnel/IP quality check is the authoritative test.
+                # An explicit country refresh is a request to discover that
+                # region. Advertised sessions, speed, and ping are stale
+                # signals for public directories, so defer those checks to
+                # the real tunnel/IP quality probe. The normal global sweep
+                # still uses them to keep its broad queue bounded.
                 country_key = country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
-                if reject_reason and country_counts[country_key] <= 1:
+                if country_filter or (reject_reason and country_counts[country_key] <= 1):
                     reject_reason = ""
                 if reject_reason:
                     rejected[reject_reason] = rejected.get(reject_reason, 0) + 1

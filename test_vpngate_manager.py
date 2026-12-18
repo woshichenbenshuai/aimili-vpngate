@@ -76,17 +76,19 @@ class NodeLifecycleTests(unittest.TestCase):
             "Ping": "4", "Speed": "288887504", "CountryLong": "Taiwan", "CountryShort": "TW",
             "NumVpnSessions": "100", "OpenVPN_ConfigData_Base64": base64.b64encode(config.encode()).decode(),
         }
+        second = dict(row, IP="140.111.148.18", HostName="rare2.example")
         stream = io.StringIO()
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         writer.writerow(row)
+        writer.writerow(second)
         with patch.object(manager, "fetch_publicvpnlist_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=stream.getvalue()), \
              patch.object(manager, "cached_nodes", return_value=[]), \
              patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
             candidates = manager.fetch_candidates("台湾")
-        self.assertEqual(len(candidates), 1)
-        self.assertEqual(candidates[0]["country"], "台湾")
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual({candidate["country"] for candidate in candidates}, {"台湾"})
 
     def test_probe_selection_rotates_upstream_sources(self) -> None:
         nodes = []
