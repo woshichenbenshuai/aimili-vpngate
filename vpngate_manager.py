@@ -1325,6 +1325,11 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
         try:
             api_text = fetch_api_text()
             rows = parse_vpngate_rows(api_text)
+            country_counts = Counter(
+                country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
+                for row in rows[:MAX_SCAN_ROWS]
+                if row.get("IP") and row.get("OpenVPN_ConfigData_Base64")
+            )
             for row in rows[:MAX_SCAN_ROWS]:
                 if country_filter and not country_matches(country_filter, row.get("CountryLong"), row.get("CountryShort")):
                     continue
@@ -1348,6 +1353,12 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
                     rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
                     continue
                 reject_reason = clean_candidate_reject_reason(node)
+                # Keep the only candidate for a rare country in the probe
+                # pool. Advertised sessions or speed are stale signals there
+                # and the tunnel/IP quality check is the authoritative test.
+                country_key = country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
+                if reject_reason and country_counts[country_key] <= 1:
+                    reject_reason = ""
                 if reject_reason:
                     rejected[reject_reason] = rejected.get(reject_reason, 0) + 1
                     continue

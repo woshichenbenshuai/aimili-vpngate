@@ -98,6 +98,8 @@ sudo apt-get update
 
 调度优先补齐缺少出口的地区，轮换上游来源，单轮同一主机只测一个端口。首次探测成功后即可自动连接，后台继续分批补充。配置保存在 `vpngate_data/configs/`。PublicVPNList 下载时附加的单行 `remote-cert-tls server` 仅在原始正文匹配上游 SHA-256 时兼容，并在运行时保留。
 
+地区刷新会保留稀有地区的唯一候选，即使目录上报的会话数或速度已过期。它仍必须通过真实 OpenVPN 隧道、出口 IP 归属、纯度和代理检测，目录指标只影响普通候选的排序。
+
 | 环境变量 | 默认值 | 用途 |
 | --- | ---: | --- |
 | `TARGET_VALID_NODES` / `TARGET_VALID_COUNTRIES` | 60 / 30 | 独立出口和地区的补充目标，实际数量取决于上游和 VPS 网络 |

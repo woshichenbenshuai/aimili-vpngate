@@ -61,6 +61,33 @@ class NodeQualityTests(unittest.TestCase):
 
 
 class NodeLifecycleTests(unittest.TestCase):
+    def test_rare_country_candidate_survives_stale_session_limit(self) -> None:
+        import base64
+        import csv
+
+        config = "client\nremote 140.111.148.17 992 tcp\n"
+        fields = [
+            "HostName", "IP", "Score", "Ping", "Speed", "CountryLong", "CountryShort",
+            "NumVpnSessions", "Uptime", "TotalUsers", "TotalTraffic", "LogType", "Operator",
+            "Message", "OpenVPN_ConfigData_Base64",
+        ]
+        row = {
+            "HostName": "rare.example", "IP": "140.111.148.17", "Score": "932234",
+            "Ping": "4", "Speed": "288887504", "CountryLong": "Taiwan", "CountryShort": "TW",
+            "NumVpnSessions": "100", "OpenVPN_ConfigData_Base64": base64.b64encode(config.encode()).decode(),
+        }
+        stream = io.StringIO()
+        writer = csv.DictWriter(stream, fieldnames=fields)
+        writer.writeheader()
+        writer.writerow(row)
+        with patch.object(manager, "fetch_publicvpnlist_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_api_text", return_value=stream.getvalue()), \
+             patch.object(manager, "cached_nodes", return_value=[]), \
+             patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
+            candidates = manager.fetch_candidates("台湾")
+        self.assertEqual(len(candidates), 1)
+        self.assertEqual(candidates[0]["country"], "台湾")
+
     def test_probe_selection_rotates_upstream_sources(self) -> None:
         nodes = []
         for source in ("AutoOVPN", "VPNGate", "IPSpeed"):
