@@ -1048,18 +1048,20 @@ class MultiSourceTests(unittest.TestCase):
         try:
             with patch.object(manager, "_maintain_valid_nodes", side_effect=fake_maintain), \
                  patch.object(manager, "load_ui_config", return_value={"username": "", "password": "", "port": port}):
-                # 1. GET / serves refactored console without external Google Fonts
+                # 1. GET / serves refactored console with a single primary refill button and no Google Fonts
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                 self.assertEqual(resp.status, 200)
-                self.assertIn("拉取新目录", html)
-                self.assertIn("继续检测补齐", html)
+                self.assertIn('id="btn_refill"', html)
+                self.assertIn("立即补齐", html)
+                self.assertIn('id="btn_force_refresh"', html)
+                self.assertIn("强制重拉上游目录", html)
                 self.assertIn('id="transport_filter"', html)
                 self.assertIn('id="source_chips"', html)
                 self.assertNotIn("fonts.googleapis.com", html)
                 self.assertNotIn("fonts.googleapis.com", manager.LOGIN_HTML)
 
-                # 2. POST /api/refresh_nodes runs async with refresh=True
+                # 2. POST /api/refresh_nodes forces refresh=True asynchronously
                 req1 = urllib.request.Request(f"http://127.0.0.1:{port}/api/refresh_nodes", data=b"{}", method="POST")
                 with urllib.request.urlopen(req1, timeout=5) as resp1:
                     body1 = json.loads(resp1.read().decode("utf-8"))
@@ -1084,9 +1086,9 @@ class MultiSourceTests(unittest.TestCase):
                     manager.time.sleep(0.02)
                 self.assertFalse(manager.get_state()["is_maintaining"])
 
-                # 4. POST /api/check runs async with refresh=False (skips catalog re-fetch)
+                # 4. POST /api/check skips catalog re-fetch (refresh=False) when catalog is fresh
+                manager.set_state(last_full_fetch_at=manager.time.time())
                 entered.clear()
-                gate.set()
                 req2 = urllib.request.Request(f"http://127.0.0.1:{port}/api/check", data=b"{}", method="POST")
                 with urllib.request.urlopen(req2, timeout=5) as resp2:
                     body2 = json.loads(resp2.read().decode("utf-8"))
@@ -1098,9 +1100,24 @@ class MultiSourceTests(unittest.TestCase):
                         break
                     manager.time.sleep(0.02)
 
+                # 5. POST /api/check auto-refreshes (refresh=True) when catalog is stale
+                manager.set_state(last_full_fetch_at=0)
+                entered.clear()
+                req3 = urllib.request.Request(f"http://127.0.0.1:{port}/api/check", data=b"{}", method="POST")
+                with urllib.request.urlopen(req3, timeout=5) as resp3:
+                    body3 = json.loads(resp3.read().decode("utf-8"))
+                self.assertTrue(body3["ok"])
+                self.assertTrue(body3["started"])
+                self.assertTrue(entered.wait(timeout=2))
+                for _ in range(50):
+                    if not manager.maintenance_lock.locked():
+                        break
+                    manager.time.sleep(0.02)
+
                 self.assertEqual(calls, [
                     {"force": False, "country_filter": None, "refresh": True},
                     {"force": False, "country_filter": None, "refresh": False},
+                    {"force": False, "country_filter": None, "refresh": True},
                 ])
         finally:
             gate.set()

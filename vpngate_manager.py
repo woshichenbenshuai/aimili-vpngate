@@ -3436,14 +3436,19 @@ def start_maintenance_async(
     *,
     force: bool = False,
     country_filter: str | None = None,
-    refresh: bool = True,
+    refresh: bool | None = None,
 ) -> tuple[bool, str]:
     if is_connecting:
         return False, "节点连接正在进行，请稍后再试"
     if not maintenance_lock.acquire(blocking=False):
         return False, "后台已有维护任务正在运行，请等待本轮完成"
 
-    effective_refresh = bool(refresh or country_filter or not cached_nodes())
+    if refresh is None:
+        last_full = float(read_json(STATE_FILE, {}).get("last_full_fetch_at") or 0)
+        catalog_stale = (time.time() - last_full >= FETCH_INTERVAL_SECONDS)
+        effective_refresh = bool(country_filter or not cached_nodes() or catalog_stale)
+    else:
+        effective_refresh = bool(refresh or country_filter or not cached_nodes())
     if country_filter:
         start_msg = f"已在后台启动「{country_filter}」地区节点拉取与检测"
         status_msg = f"正在拉取「{country_filter}」地区候选节点..."
@@ -3451,7 +3456,7 @@ def start_maintenance_async(
         start_msg = "已在后台启动全量目录拉取与节点检测"
         status_msg = "正在从多源拉取最新候选目录..."
     else:
-        start_msg = "已在后台启动下一轮未测节点补齐探测"
+        start_msg = "目录仍在有效期内，已跳过重拉并在后台继续探测补齐"
         status_msg = "正在挑选缺口地区候选节点开始探测..."
 
     set_state(last_check_message=status_msg)
@@ -4582,17 +4587,11 @@ INDEX_HTML = r"""<!doctype html>
     </div>
 
     <div class="header-actions">
-      <button id="refresh" class="btn-emerald" title="从多源重新拉取最新候选目录并启动后台探测">
-        <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
-          <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 1121.21 8H18.5" />
-        </svg>
-        <span>拉取新目录</span>
-      </button>
-      <button id="check" class="btn-primary" title="跳过重拉目录，立刻在后台继续探测下一批未测候选节点">
+      <button id="btn_refill" class="btn-primary" title="智能补齐：目录过期或为空时自动先拉取最新上游，否则直接后台探测下一批未测节点">
         <svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2.2">
           <path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z" />
         </svg>
-        <span>继续检测补齐</span>
+        <span>立即补齐</span>
       </button>
       <div class="dropdown">
         <button id="admin_btn" class="btn-ghost" type="button">
@@ -4602,6 +4601,7 @@ INDEX_HTML = r"""<!doctype html>
           <span>管理员</span>
         </button>
         <div id="admin_dropdown" class="dropdown-menu">
+          <button type="button" id="btn_force_refresh" class="dropdown-item">强制重拉上游目录</button>
           <button type="button" class="dropdown-item" onclick="openSettingsModal()">账号与端口设置</button>
           <button type="button" class="dropdown-item danger" onclick="logoutAdmin()">退出登录</button>
         </div>
@@ -5126,7 +5126,7 @@ function renderActiveCard(activeNode) {
             <span class="badge badge-err">未连接出口</span>
             <strong style="font-size: 14px; color: var(--text-secondary);">当前本地代理处于阻断保护状态</strong>
           </div>
-          <div class="active-meta">在下方列表点击任意可用节点的「切换」立即启用，或点击右上角「继续检测补齐」加速探测新出口。</div>
+          <div class="active-meta">在下方列表点击任意可用节点的「切换」立即启用，或点击右上角「立即补齐」加速探测新出口。</div>
         </div>
       </div>
     </div>`;
@@ -5149,8 +5149,8 @@ function renderHeaderState(activeNode) {
     pill.innerHTML = `<span class="dot"></span>空闲待命`;
   }
 
-  $("refresh").disabled = busy;
-  $("check").disabled = busy;
+  $("btn_refill").disabled = busy;
+  $("btn_force_refresh").disabled = busy;
 
   const activeText = activeNode ? `${nodeCountry(activeNode)} (${sourceKey(activeNode)})` : "无活动连接";
   const statusMsg = state.last_check_message || "服务运行中";
@@ -5177,7 +5177,7 @@ function render() {
   currentPageNodes = shown.slice(startIdx, endIdx);
 
   if (currentPageNodes.length === 0) {
-    $("rows").innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-secondary); padding: 44px 16px;">没有符合当前筛选条件的节点，可清空筛选或点击「拉取新目录 / 继续检测补齐」。</td></tr>`;
+    $("rows").innerHTML = `<tr><td colspan="8" style="text-align: center; color: var(--text-secondary); padding: 44px 16px;">没有符合当前筛选条件的节点，可清空筛选或点击右上角「立即补齐」。</td></tr>`;
   } else {
     $("rows").innerHTML = currentPageNodes.map(n => {
       const isAct = Boolean(activeNode && n.id === activeNode.id);
@@ -5449,8 +5449,11 @@ function startCountryRefreshPolling(country) {
 }
 
 /* Event Bindings */
-$("refresh").onclick = () => triggerMaintenance("./api/refresh_nodes");
-$("check").onclick = () => triggerMaintenance("./api/check");
+$("btn_refill").onclick = () => triggerMaintenance("./api/check");
+$("btn_force_refresh").onclick = () => {
+  $("admin_dropdown").classList.remove("open");
+  triggerMaintenance("./api/refresh_nodes");
+};
 
 $("search").oninput = () => { currentPage = 1; render(); };
 $("pool_filter").onchange = () => { currentPage = 1; render(); };
@@ -5984,7 +5987,7 @@ class Handler(BaseHTTPRequestHandler):
 
         if effective_path == "/api/check":
             try:
-                started, msg = start_maintenance_async(force=False, refresh=False)
+                started, msg = start_maintenance_async(force=False, refresh=None)
                 self.send_json({"ok": True, "started": started, "message": msg})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
