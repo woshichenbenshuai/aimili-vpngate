@@ -75,6 +75,9 @@ VPNGATE_POOL_RAW_BASE = os.environ.get(
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/{commit}/{path}",
 )
 VPNGATE_POOL_LIMIT = int(os.environ.get("VPNGATE_POOL_LIMIT", "0"))
+VPNGATE_POOL_ONLY_VERIFIED = os.environ.get("VPNGATE_POOL_ONLY_VERIFIED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
 VPNGATE_POOL_MAX_CATALOG_BYTES = int(
     os.environ.get("VPNGATE_POOL_MAX_CATALOG_BYTES", str(32 * 1024 * 1024))
 )
@@ -89,11 +92,47 @@ AUTOOVPN_FALLBACK_URL = os.environ.get(
     "AUTOOVPN_FALLBACK_URL",
     "https://cdn.jsdelivr.net/gh/9xN/auto-ovpn@main/json/data.json",
 )
+PROXY_POOL_ENABLED = os.environ.get("PROXY_POOL_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+PROXY_TEST_TIMEOUT_SECONDS = int(os.environ.get("PROXY_TEST_TIMEOUT_SECONDS", "8"))
+MONOSANS_ENABLED = os.environ.get("MONOSANS_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+MONOSANS_URL = os.environ.get(
+    "MONOSANS_URL",
+    "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json",
+)
+MONOSANS_FALLBACK_URL = os.environ.get(
+    "MONOSANS_FALLBACK_URL",
+    "https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies.json",
+)
+MONOSANS_LIMIT = int(os.environ.get("MONOSANS_LIMIT", "0"))
+PROXYSCRAPE_ENABLED = os.environ.get("PROXYSCRAPE_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+PROXYSCRAPE_URL = os.environ.get(
+    "PROXYSCRAPE_URL",
+    "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json",
+)
+PROXYSCRAPE_LIMIT = int(os.environ.get("PROXYSCRAPE_LIMIT", "400"))
+PROXIFLY_ENABLED = os.environ.get("PROXIFLY_ENABLED", "0").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+PROXIFLY_SOCKS5_URL = os.environ.get(
+    "PROXIFLY_SOCKS5_URL",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.json",
+)
+PROXIFLY_HTTPS_URL = os.environ.get(
+    "PROXIFLY_HTTPS_URL",
+    "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.json",
+)
+PROXIFLY_LIMIT = int(os.environ.get("PROXIFLY_LIMIT", "800"))
 MAX_NODE_LIST = int(os.environ.get("MAX_NODE_LIST", "0"))
 MAX_TEST_NODES = int(os.environ.get("MAX_TEST_NODES", "20"))
 MAX_TEST_WORKERS = int(os.environ.get("MAX_TEST_WORKERS", "10"))
 MAINTENANCE_PROBE_NODES = int(
-    os.environ.get("MAINTENANCE_PROBE_NODES", "120")
+    os.environ.get("MAINTENANCE_PROBE_NODES", "160")
 )
 REFILL_INTERVAL_SECONDS = int(os.environ.get("REFILL_INTERVAL_SECONDS", "90"))
 FETCH_INTERVAL_SECONDS = int(os.environ.get("FETCH_INTERVAL_SECONDS", "960"))
@@ -101,8 +140,8 @@ CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "960"))
 PROBE_RECHECK_INTERVAL_SECONDS = int(
     os.environ.get("PROBE_RECHECK_INTERVAL_SECONDS", str(6 * 60 * 60))
 )
-TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "60"))
-TARGET_VALID_COUNTRIES = int(os.environ.get("TARGET_VALID_COUNTRIES", "30"))
+TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "100"))
+TARGET_VALID_COUNTRIES = int(os.environ.get("TARGET_VALID_COUNTRIES", "50"))
 NODE_RETENTION_SECONDS = int(os.environ.get("NODE_RETENTION_SECONDS", "86400"))
 MAX_SCAN_ROWS = int(os.environ.get("MAX_SCAN_ROWS", "1000"))
 OPENVPN_TEST_TIMEOUT_SECONDS = int(os.environ.get("OPENVPN_TEST_TIMEOUT_SECONDS", "35"))
@@ -131,11 +170,14 @@ ACCEPTED_EXIT_IP_TYPES = {
     if item.strip()
 }
 MIN_PURITY_SCORE = int(os.environ.get("MIN_PURITY_SCORE", "70"))
+ALLOW_OPENVPN_PROXY_FLAG = os.environ.get("ALLOW_OPENVPN_PROXY_FLAG", "0").strip().lower() in {
+    "1", "true", "yes", "on",
+}
 SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist",
+        "Monosans,ProxyScrape,AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly",
     ).split(",")
     if item.strip()
 )
@@ -212,9 +254,11 @@ collector_wakeup = threading.Event()
 active_sessions: dict[str, float] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 active_openvpn_node_id = ""
+active_node_transport = ""
 is_connecting = False
 last_active_ping_time = 0.0
 last_active_latency = 0
+_host_public_ip: str | None = None
 
 def ensure_dirs() -> None:
     DATA_DIR.mkdir(exist_ok=True)
@@ -414,6 +458,7 @@ def get_state() -> dict[str, Any]:
     global active_openvpn_node_id, is_connecting
     state = read_json(STATE_FILE, {})
     state["active_openvpn_node_id"] = active_openvpn_node_id
+    state["active_node_transport"] = active_node_transport
     state["is_connecting"] = is_connecting
     state.setdefault("api_url", API_URL)
     state["target_valid_nodes"] = TARGET_VALID_NODES
@@ -432,9 +477,23 @@ def get_state() -> dict[str, Any]:
     state.setdefault("vpngate_pool_cdn_base", VPNGATE_POOL_CDN_BASE)
     state.setdefault("vpngate_pool_raw_base", VPNGATE_POOL_RAW_BASE)
     state.setdefault("vpngate_pool_limit", VPNGATE_POOL_LIMIT)
+    state.setdefault("vpngate_pool_only_verified", VPNGATE_POOL_ONLY_VERIFIED)
     state.setdefault("autoovpn_enabled", AUTOOVPN_ENABLED)
     state.setdefault("autoovpn_url", AUTOOVPN_URL)
     state.setdefault("autoovpn_fallback_url", AUTOOVPN_FALLBACK_URL)
+    state.setdefault("proxy_pool_enabled", PROXY_POOL_ENABLED)
+    state.setdefault("proxy_test_timeout_seconds", PROXY_TEST_TIMEOUT_SECONDS)
+    state.setdefault("monosans_enabled", MONOSANS_ENABLED)
+    state.setdefault("monosans_url", MONOSANS_URL)
+    state.setdefault("monosans_limit", MONOSANS_LIMIT)
+    state.setdefault("proxyscrape_enabled", PROXYSCRAPE_ENABLED)
+    state.setdefault("proxyscrape_url", PROXYSCRAPE_URL)
+    state.setdefault("proxyscrape_limit", PROXYSCRAPE_LIMIT)
+    state.setdefault("proxifly_enabled", PROXIFLY_ENABLED)
+    state.setdefault("proxifly_socks5_url", PROXIFLY_SOCKS5_URL)
+    state.setdefault("proxifly_https_url", PROXIFLY_HTTPS_URL)
+    state.setdefault("proxifly_limit", PROXIFLY_LIMIT)
+    state.setdefault("allow_openvpn_proxy_flag", ALLOW_OPENVPN_PROXY_FLAG)
     state.setdefault("ip_info_fallback_url", vpn_utils.IP_INFO_FALLBACK_URL)
     state.setdefault("ip_info_fallback_workers", vpn_utils.IP_INFO_FALLBACK_WORKERS)
     state.setdefault("max_node_list", MAX_NODE_LIST)
@@ -845,6 +904,15 @@ def fetch_vpngate_pool_candidates(
             entry.get("country_code"),
         ):
             continue
+        if VPNGATE_POOL_ONLY_VERIFIED:
+            vpn_probe = entry.get("vpn_probe") if isinstance(entry.get("vpn_probe"), dict) else {}
+            tcp_probe = entry.get("tcp_probe") if isinstance(entry.get("tcp_probe"), dict) else {}
+            vpn_status = str(vpn_probe.get("status") or "").strip().lower()
+            tcp_status = str(tcp_probe.get("status") or "").strip().lower()
+            present = entry.get("present_in_latest_source") is True
+            if vpn_status == "failed" or not (vpn_status == "verified" or tcp_status == "reachable" or present):
+                rejected["unverified_or_stale"] = rejected.get("unverified_or_stale", 0) + 1
+                continue
         try:
             node = vpngate_pool_entry_to_node(entry, commit)
         except Exception as exc:
@@ -1000,6 +1068,348 @@ def fetch_autoovpn_candidates(
         seen_endpoints.add(endpoint_key)
     return nodes, rejected
 
+
+def is_public_ipv4(value: str) -> bool:
+    try:
+        ip = ipaddress.IPv4Address(str(value or "").strip())
+        return bool(ip.is_global and not ip.is_multicast)
+    except ValueError:
+        return False
+
+
+def node_transport(node: dict[str, Any]) -> str:
+    return "proxy" if str(node.get("transport") or "").strip().lower() == "proxy" else "openvpn"
+
+
+def proxy_entry_to_node(
+    *,
+    source: str,
+    upstream_source: str,
+    scheme: str,
+    host: str,
+    port: int,
+    country_code: str = "",
+    country_name: str = "",
+    ping_ms: int = 0,
+    owner: str = "",
+    asn: str = "",
+    upstream_fresh: bool = True,
+    upstream_successes_7d: int = 1,
+) -> dict[str, Any]:
+    normalized_scheme = str(scheme or "").strip().lower()
+    if normalized_scheme == "https":
+        normalized_scheme = "http"
+    if normalized_scheme not in ("socks5", "http"):
+        raise ValueError(f"Unsupported proxy scheme: {scheme!r}")
+    if not is_public_ipv4(host):
+        raise ValueError(f"Non-public proxy host rejected: {host!r}")
+    if not (1 <= port <= 65535):
+        raise ValueError(f"Invalid proxy port: {port!r}")
+
+    cc = str(country_code or "").strip().upper()
+    cname = str(country_name or "").strip()
+    country_zh = country_display_name(cname) or country_display_name(cc) or cname or cc
+    prefix = "MS" if source == "monosans" else "PS" if source == "proxyscrape" else "PF" if source == "proxifly" else "PRX"
+    node_id = safe_name("_".join([prefix, cc or "XX", host, str(port), normalized_scheme]))
+    now = time.time()
+    return {
+        "id": node_id,
+        "source": source,
+        "upstream_source": upstream_source,
+        "transport": "proxy",
+        "proxy_scheme": normalized_scheme,
+        "country": country_zh,
+        "country_short": cc,
+        "host_name": "",
+        "ip": host,
+        "score": 0,
+        "ping": max(0, parse_int(ping_ms)),
+        "speed": 0,
+        "sessions": 0,
+        "owner": owner,
+        "asn": asn,
+        "as_name": owner,
+        "location": "",
+        "ip_type": "",
+        "quality": "",
+        "latency_ms": 0,
+        "config_file": "",
+        "config_text": "",
+        "config_hash": "",
+        "upstream_fresh": upstream_fresh,
+        "upstream_successes_7d": upstream_successes_7d,
+        "proto": normalized_scheme,
+        "remote_host": host,
+        "remote_port": port,
+        "exit_ip": "",
+        "fetched_at": now,
+        "probe_status": "not_checked",
+        "probe_message": "",
+        "probed_at": 0,
+        "last_probe_at": 0,
+        "probe_successes": 0,
+        "probe_failures": 0,
+        "consecutive_failures": 0,
+        "purity_score": 0,
+        "purity_status": "unknown",
+        "purity_reasons": [],
+        "first_seen_at": now,
+        "last_seen_at": now,
+    }
+
+
+def fetch_monosans_dataset() -> list[dict[str, Any]]:
+    urls = [url for url in (MONOSANS_URL, MONOSANS_FALLBACK_URL) if url]
+    last_error: Exception | None = None
+    data: Any = None
+    for url in dict.fromkeys(urls):
+        try:
+            data = fetch_json_url(url, timeout=30, max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES)
+            break
+        except Exception as exc:
+            last_error = exc
+    if not isinstance(data, list):
+        raise RuntimeError(f"Monosans proxy dataset fetch failed: {last_error}")
+    return [entry for entry in data if isinstance(entry, dict)]
+
+
+def fetch_monosans_candidates(
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: dict[str, int] = {}
+    if not PROXY_POOL_ENABLED or not MONOSANS_ENABLED:
+        return [], rejected
+
+    entries = fetch_monosans_dataset()
+    nodes: list[dict[str, Any]] = []
+    observed = seen_endpoints.copy()
+    for entry in entries:
+        protocol = str(entry.get("protocol") or "").strip().lower()
+        if protocol not in ("socks5", "http"):
+            rejected["unsupported_protocol"] = rejected.get("unsupported_protocol", 0) + 1
+            continue
+        if entry.get("username") or entry.get("password"):
+            rejected["auth_required"] = rejected.get("auth_required", 0) + 1
+            continue
+        geo = entry.get("geolocation") if isinstance(entry.get("geolocation"), dict) else {}
+        country_obj = geo.get("country") if isinstance(geo.get("country"), dict) else {}
+        cc = str(country_obj.get("iso_code") or "").strip().upper()
+        cname = str((country_obj.get("names") or {}).get("en") or "") if isinstance(country_obj.get("names"), dict) else ""
+        if country_filter and not country_matches(country_filter, cname, cc):
+            continue
+        asn_obj = entry.get("asn") if isinstance(entry.get("asn"), dict) else {}
+        org_name = str(asn_obj.get("autonomous_system_organization") or "").strip()
+        asn_num = asn_obj.get("autonomous_system_number")
+        asn_str = f"AS{asn_num}" if asn_num else ""
+        if org_name and any(kw in org_name.casefold() for kw in DATACENTER_PROVIDER_KEYWORDS):
+            rejected["datacenter_asn"] = rejected.get("datacenter_asn", 0) + 1
+            continue
+        try:
+            node = proxy_entry_to_node(
+                source="monosans",
+                upstream_source="Monosans",
+                scheme=protocol,
+                host=str(entry.get("host") or "").strip(),
+                port=parse_int(entry.get("port")),
+                country_code=cc,
+                country_name=cname,
+                ping_ms=int(parse_float(entry.get("timeout")) * 1000),
+                owner=org_name,
+                asn=asn_str,
+                upstream_fresh=True,
+                upstream_successes_7d=2,
+            )
+        except Exception:
+            rejected["invalid_record"] = rejected.get("invalid_record", 0) + 1
+            continue
+        endpoint_key = node_endpoint_key(node)
+        if not endpoint_key or endpoint_key in observed:
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+        if is_blacklisted(node, blacklist):
+            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+            continue
+        hard_reason = hard_candidate_reject_reason(node)
+        if hard_reason:
+            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+            continue
+        nodes.append(node)
+        observed.add(endpoint_key)
+
+    if 0 < MONOSANS_LIMIT < len(nodes):
+        nodes = balanced_slice(nodes, MONOSANS_LIMIT, Counter(), time.time())
+    seen_endpoints.update(node_endpoint_key(node) for node in nodes)
+    return nodes, rejected
+
+
+def fetch_proxyscrape_dataset() -> list[dict[str, Any]]:
+    data = fetch_json_url(PROXYSCRAPE_URL, timeout=25, max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES)
+    proxies = data.get("proxies") if isinstance(data, dict) else data
+    if not isinstance(proxies, list):
+        raise RuntimeError("ProxyScrape v4 response missing proxies list")
+    return [entry for entry in proxies if isinstance(entry, dict)]
+
+
+def fetch_proxyscrape_candidates(
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: dict[str, int] = {}
+    if not PROXY_POOL_ENABLED or not PROXYSCRAPE_ENABLED:
+        return [], rejected
+
+    entries = fetch_proxyscrape_dataset()
+    nodes: list[dict[str, Any]] = []
+    observed = seen_endpoints.copy()
+    for entry in entries:
+        if entry.get("alive") is False:
+            rejected["offline"] = rejected.get("offline", 0) + 1
+            continue
+        protocol = str(entry.get("protocol") or "").strip().lower()
+        if protocol not in ("socks5", "http"):
+            rejected["unsupported_protocol"] = rejected.get("unsupported_protocol", 0) + 1
+            continue
+        if protocol == "http" and entry.get("ssl") is not True:
+            rejected["no_ssl"] = rejected.get("no_ssl", 0) + 1
+            continue
+        ip_data = entry.get("ip_data") if isinstance(entry.get("ip_data"), dict) else {}
+        if ip_data.get("hosting") is True:
+            rejected["hosting_ip"] = rejected.get("hosting_ip", 0) + 1
+            continue
+        if ip_data.get("proxy") is True:
+            rejected["proxy_ip"] = rejected.get("proxy_ip", 0) + 1
+            continue
+        isp_name = str(ip_data.get("isp") or ip_data.get("org") or "").strip()
+        as_text = str(ip_data.get("as") or "").strip()
+        provider_text = f"{isp_name} {as_text}".casefold()
+        if provider_text.strip() and any(kw in provider_text for kw in DATACENTER_PROVIDER_KEYWORDS):
+            rejected["datacenter_asn"] = rejected.get("datacenter_asn", 0) + 1
+            continue
+        cc = str(ip_data.get("countryCode") or "").strip().upper()
+        cname = str(ip_data.get("country") or "").strip()
+        if country_filter and not country_matches(country_filter, cname, cc):
+            continue
+        asn_token = as_text.split(" ", 1)[0] if as_text.upper().startswith("AS") else ""
+        avg_timeout = parse_float(entry.get("average_timeout") or entry.get("timeout"))
+        try:
+            node = proxy_entry_to_node(
+                source="proxyscrape",
+                upstream_source="ProxyScrape",
+                scheme=protocol,
+                host=str(entry.get("ip") or "").strip(),
+                port=parse_int(entry.get("port")),
+                country_code=cc,
+                country_name=cname,
+                ping_ms=int(avg_timeout) if avg_timeout > 20 else int(avg_timeout * 1000),
+                owner=isp_name,
+                asn=asn_token,
+                upstream_fresh=True,
+                upstream_successes_7d=2,
+            )
+        except Exception:
+            rejected["invalid_record"] = rejected.get("invalid_record", 0) + 1
+            continue
+        endpoint_key = node_endpoint_key(node)
+        if not endpoint_key or endpoint_key in observed:
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+        if is_blacklisted(node, blacklist):
+            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+            continue
+        hard_reason = hard_candidate_reject_reason(node)
+        if hard_reason:
+            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+            continue
+        nodes.append(node)
+        observed.add(endpoint_key)
+
+    if 0 < PROXYSCRAPE_LIMIT < len(nodes):
+        nodes = balanced_slice(nodes, PROXYSCRAPE_LIMIT, Counter(), time.time())
+    seen_endpoints.update(node_endpoint_key(node) for node in nodes)
+    return nodes, rejected
+
+
+def fetch_proxifly_dataset() -> list[dict[str, Any]]:
+    combined: list[dict[str, Any]] = []
+    errors: list[str] = []
+    for default_scheme, url in (("socks5", PROXIFLY_SOCKS5_URL), ("http", PROXIFLY_HTTPS_URL)):
+        if not url:
+            continue
+        try:
+            data = fetch_json_url(url, timeout=30, max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES)
+            if isinstance(data, list):
+                for item in data:
+                    if isinstance(item, dict):
+                        copied = dict(item)
+                        copied.setdefault("_default_scheme", default_scheme)
+                        combined.append(copied)
+        except Exception as exc:
+            errors.append(f"{url}: {exc}")
+    if not combined and errors:
+        raise RuntimeError(f"Proxifly fetch failed: {'; '.join(errors)}")
+    return combined
+
+
+def fetch_proxifly_candidates(
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: dict[str, int] = {}
+    if not PROXY_POOL_ENABLED or not PROXIFLY_ENABLED:
+        return [], rejected
+
+    entries = fetch_proxifly_dataset()
+    nodes: list[dict[str, Any]] = []
+    observed = seen_endpoints.copy()
+    for entry in entries:
+        raw_proto = str(entry.get("protocol") or entry.get("_default_scheme") or "").strip().lower()
+        scheme = "http" if raw_proto in ("http", "https") else raw_proto
+        if scheme not in ("socks5", "http"):
+            rejected["unsupported_protocol"] = rejected.get("unsupported_protocol", 0) + 1
+            continue
+        geo = entry.get("geolocation") if isinstance(entry.get("geolocation"), dict) else {}
+        cc = str(geo.get("country") or "").strip().upper()
+        if cc == "ZZ":
+            cc = ""
+        if country_filter and not country_matches(country_filter, cc):
+            continue
+        try:
+            node = proxy_entry_to_node(
+                source="proxifly",
+                upstream_source="Proxifly",
+                scheme=scheme,
+                host=str(entry.get("ip") or "").strip(),
+                port=parse_int(entry.get("port")),
+                country_code=cc,
+                upstream_fresh=True,
+                upstream_successes_7d=2 if raw_proto == "https" else 1,
+            )
+        except Exception:
+            rejected["invalid_record"] = rejected.get("invalid_record", 0) + 1
+            continue
+        endpoint_key = node_endpoint_key(node)
+        if not endpoint_key or endpoint_key in observed:
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+        if is_blacklisted(node, blacklist):
+            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+            continue
+        hard_reason = hard_candidate_reject_reason(node)
+        if hard_reason:
+            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+            continue
+        nodes.append(node)
+        observed.add(endpoint_key)
+
+    if 0 < PROXIFLY_LIMIT < len(nodes):
+        nodes = balanced_slice(nodes, PROXIFLY_LIMIT, Counter(), time.time())
+    seen_endpoints.update(node_endpoint_key(node) for node in nodes)
+    return nodes, rejected
+
 def load_blacklist() -> dict[str, dict[str, Any]]:
     raw = read_json(BLACKLIST_FILE, {})
     if not isinstance(raw, dict):
@@ -1050,21 +1460,30 @@ def node_endpoint_key(node: dict[str, Any]) -> str:
     proto = vpn_utils.normalize_proto(node.get("proto") or node.get("transport") or "")
     return f"{host}|{port}|{proto}" if host else ""
 
-def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
+def apply_purity_score(info: dict[str, Any], allow_proxy_flag: bool = False) -> dict[str, Any]:
     ip_type = str(info.get("ip_type") or "").strip().lower()
     quality = str(info.get("quality") or "").strip().lower()
+    is_hosting = info.get("is_hosting")
+    if is_hosting is None:
+        is_hosting = ip_type == "hosting" or quality == "datacenter"
+    is_hosting = bool(is_hosting)
+    is_proxy = bool(info.get("is_proxy")) or ip_type == "proxy" or quality == "proxy"
+    proxy_relaxed = bool(allow_proxy_flag and not is_hosting and is_proxy)
     provider_text = " ".join(
         str(info.get(key) or "")
         for key in ("owner", "asn", "as_name")
     ).casefold()
     reasons: list[str] = []
 
-    if ip_type == "proxy" or quality == "proxy":
-        score = 5
-        reasons.append("proxy_detected")
-    elif ip_type == "hosting" or quality == "datacenter":
+    if is_hosting or ip_type == "hosting" or quality == "datacenter":
         score = 0
         reasons.append("hosting_detected")
+    elif ip_type == "proxy" or quality == "proxy":
+        if proxy_relaxed:
+            score = 75
+        else:
+            score = 5
+            reasons.append("proxy_detected")
     elif ip_type == "residential":
         score = 88
     elif ip_type == "mobile":
@@ -1086,7 +1505,7 @@ def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
         score = min(score, 40)
         reasons.append("network_owner_unknown")
 
-    if not exit_type_allowed(ip_type):
+    if not exit_type_allowed(ip_type) and not proxy_relaxed:
         reasons.append("exit_type_not_allowed")
     if str(info.get("exit_ip") or info.get("ip") or "").startswith(DENY_NODE_IP_PREFIXES):
         score = 0
@@ -1102,16 +1521,32 @@ def apply_purity_score(info: dict[str, Any]) -> dict[str, Any]:
     else:
         status = "low"
 
+    info["is_hosting"] = is_hosting
+    info["is_proxy"] = is_proxy
     info["purity_score"] = score
     info["purity_status"] = status
     info["purity_reasons"] = reasons
     return info
 
+def openvpn_proxy_flag_allowed(node: dict[str, Any]) -> bool:
+    return bool(
+        ALLOW_OPENVPN_PROXY_FLAG
+        and node_transport(node) == "openvpn"
+        and node.get("is_hosting") is False
+        and (
+            str(node.get("ip_type") or "").strip().lower() == "proxy"
+            or node.get("quality") == "proxy"
+        )
+    )
+
 def node_quality_allowed(node: dict[str, Any]) -> bool:
+    if node.get("quality") == "datacenter" or node.get("is_hosting") is True:
+        return False
+    strict_ok = exit_type_allowed(node.get("ip_type")) and node.get("quality") != "proxy"
+    if not strict_ok and not openvpn_proxy_flag_allowed(node):
+        return False
     return (
-        exit_type_allowed(node.get("ip_type"))
-        and node.get("quality") not in ("proxy", "datacenter")
-        and str(node.get("purity_status") or "") == "high"
+        str(node.get("purity_status") or "") == "high"
         and parse_int(node.get("purity_score")) >= MIN_PURITY_SCORE
     )
 
@@ -1166,11 +1601,16 @@ def finalize_probe_result(
     }
     if enrichment is not None:
         result["exit_ip"] = enrichment.get("ip", "")
-        for key in ("owner", "asn", "as_name", "location", "ip_type", "quality", "exit_country"):
+        for key in (
+            "owner", "asn", "as_name", "location", "ip_type", "quality",
+            "exit_country", "is_proxy", "is_hosting", "is_mobile",
+        ):
             if key in enrichment:
                 result[key] = enrichment.get(key, "")
-        apply_purity_score(result)
-        if ok and (not result["exit_ip"] or not node_quality_allowed(result)):
+        allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and node_transport(base) == "openvpn")
+        apply_purity_score(result, allow_proxy_flag=allow_proxy)
+        effective = {**base, **result}
+        if ok and (not result["exit_ip"] or not node_quality_allowed(effective)):
             ok = False
             reasons = ", ".join(result.get("purity_reasons") or []) or "quality_policy"
             result["probe_message"] = f"Rejected by IP quality policy: {reasons}"
@@ -1178,6 +1618,7 @@ def finalize_probe_result(
         ok = False
         for key in (
             "owner", "asn", "as_name", "location", "ip_type", "quality",
+            "is_proxy", "is_hosting", "is_mobile",
             "purity_score", "purity_status", "purity_reasons",
         ):
             if key in base:
@@ -1199,7 +1640,7 @@ def finalize_probe_result(
     result["probe_failures"] = failures
     return result
 
-def enrich_exit_ip(ip: str) -> dict[str, Any]:
+def enrich_exit_ip(ip: str, allow_proxy_flag: bool = False) -> dict[str, Any]:
     info = {
         "ip": ip,
         "remote_host": ip,
@@ -1213,7 +1654,7 @@ def enrich_exit_ip(ip: str) -> dict[str, Any]:
     if ip:
         vpn_utils.enrich_ip_info([info])
     info["ip_type"] = (info.get("ip_type") or "normal").lower()
-    return apply_purity_score(info)
+    return apply_purity_score(info, allow_proxy_flag=allow_proxy_flag)
 
 def row_to_node(row: dict[str, str], config_text: str) -> dict[str, Any]:
     ip = row.get("IP", "")
@@ -1973,6 +2414,45 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
             print(f"[vpngate_pool] source failed: {exc}", flush=True)
             log_to_json("WARNING", "Main", f"VPNGatePool source failed: {exc}")
 
+    if PROXY_POOL_ENABLED and MONOSANS_ENABLED:
+        log_to_json("INFO", "Main", "Fetching Monosans SOCKS5/HTTP proxy candidates...")
+        try:
+            ms_nodes, ms_rejected = fetch_monosans_candidates(blacklist, seen_endpoints, country_filter)
+            candidates.extend(ms_nodes)
+            for key, value in ms_rejected.items():
+                rejected[f"monosans_{key}"] = rejected.get(f"monosans_{key}", 0) + value
+            log_to_json("INFO", "Main", f"Monosans returned {len(ms_nodes)} candidates.")
+        except Exception as exc:
+            rejected["monosans_error"] = rejected.get("monosans_error", 0) + 1
+            print(f"[monosans] source failed: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"Monosans source failed: {exc}")
+
+    if PROXY_POOL_ENABLED and PROXYSCRAPE_ENABLED:
+        log_to_json("INFO", "Main", "Fetching ProxyScrape v4 SOCKS5/HTTPS proxy candidates...")
+        try:
+            ps_nodes, ps_rejected = fetch_proxyscrape_candidates(blacklist, seen_endpoints, country_filter)
+            candidates.extend(ps_nodes)
+            for key, value in ps_rejected.items():
+                rejected[f"proxyscrape_{key}"] = rejected.get(f"proxyscrape_{key}", 0) + value
+            log_to_json("INFO", "Main", f"ProxyScrape returned {len(ps_nodes)} candidates.")
+        except Exception as exc:
+            rejected["proxyscrape_error"] = rejected.get("proxyscrape_error", 0) + 1
+            print(f"[proxyscrape] source failed: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"ProxyScrape source failed: {exc}")
+
+    if PROXY_POOL_ENABLED and PROXIFLY_ENABLED:
+        log_to_json("INFO", "Main", "Fetching Proxifly SOCKS5/HTTPS proxy candidates...")
+        try:
+            pf_nodes, pf_rejected = fetch_proxifly_candidates(blacklist, seen_endpoints, country_filter)
+            candidates.extend(pf_nodes)
+            for key, value in pf_rejected.items():
+                rejected[f"proxifly_{key}"] = rejected.get(f"proxifly_{key}", 0) + value
+            log_to_json("INFO", "Main", f"Proxifly returned {len(pf_nodes)} candidates.")
+        except Exception as exc:
+            rejected["proxifly_error"] = rejected.get("proxifly_error", 0) + 1
+            print(f"[proxifly] source failed: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"Proxifly source failed: {exc}")
+
     if not candidates and vpngate_last_error is not None:
         log_to_json("ERROR", "Main", f"获取官方 API 节点失败: {vpngate_last_error}")
         raise vpngate_last_error
@@ -2231,14 +2711,21 @@ def cleanup_policy_routing() -> None:
         pass
 
 def stop_active_openvpn() -> None:
-    global active_openvpn_process, active_openvpn_node_id
+    global active_openvpn_process, active_openvpn_node_id, active_node_transport
+    proxy_server.set_active_upstream(None)
     cleanup_policy_routing()
     stop_process(active_openvpn_process)
     active_openvpn_process = None
     active_openvpn_node_id = ""
+    active_node_transport = ""
 
 def active_openvpn_running() -> bool:
     return active_openvpn_process is not None and active_openvpn_process.poll() is None
+
+def active_node_running() -> bool:
+    if active_node_transport == "proxy":
+        return bool(active_openvpn_node_id and proxy_server.get_active_upstream() is not None)
+    return active_openvpn_running()
 
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     available_nodes = sorted(
@@ -2314,7 +2801,7 @@ def measure_exit_ip(dev: str | None = None) -> tuple[str, int]:
             started = time.monotonic()
             res = subprocess.run(
                 ["curl", "-q", "-4", "-fsS", "--max-time", "6", "--max-filesize", "128", *transport, url],
-                capture_output=True, text=True, timeout=7,
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=7,
             )
             if res.returncode != 0:
                 continue
@@ -2324,6 +2811,74 @@ def measure_exit_ip(dev: str | None = None) -> tuple[str, int]:
         except (ValueError, OSError, subprocess.TimeoutExpired):
             continue
     raise RuntimeError("无法通过 VPN 隧道确认公网出口 IP")
+
+
+def get_host_public_ip() -> str:
+    global _host_public_ip
+    if _host_public_ip is not None:
+        return _host_public_ip
+    detected = ""
+    for url in ("https://api.ipify.org", "https://checkip.amazonaws.com"):
+        try:
+            res = subprocess.run(
+                ["curl", "-q", "-4", "-fsS", "--max-time", "3", "--max-filesize", "128", "--noproxy", "*", url],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=4,
+            )
+            if res.returncode == 0:
+                ip = ipaddress.IPv4Address(res.stdout.strip())
+                if ip.is_global and not ip.is_multicast:
+                    detected = str(ip)
+                    break
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            continue
+    _host_public_ip = detected
+    return detected
+
+
+def probe_proxy(node: dict[str, Any]) -> tuple[str, int]:
+    host = str(node.get("ip") or node.get("remote_host") or "").strip()
+    port = parse_int(node.get("remote_port"))
+    scheme = str(node.get("proxy_scheme") or node.get("proto") or "socks5").strip().lower()
+    if scheme == "https":
+        scheme = "http"
+    if scheme not in ("socks5", "http") or not is_public_ipv4(host) or not (1 <= port <= 65535):
+        raise RuntimeError(f"无效的上游代理地址: {scheme}://{host}:{port}")
+
+    proxy_url = f"socks5h://{host}:{port}" if scheme == "socks5" else f"http://{host}:{port}"
+    timeout = max(3, PROXY_TEST_TIMEOUT_SECONDS)
+    host_ip = get_host_public_ip()
+    for url in ("https://api.ipify.org", "https://checkip.amazonaws.com"):
+        try:
+            started = time.monotonic()
+            res = subprocess.run(
+                [
+                    "curl", "-q", "-4", "-fsS",
+                    "--max-time", str(timeout),
+                    "--max-filesize", "128",
+                    "--noproxy", "",
+                    "--proxy", proxy_url,
+                    url,
+                ],
+                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 2,
+            )
+            if res.returncode != 0:
+                continue
+            ip = ipaddress.IPv4Address(res.stdout.strip())
+            if ip.is_global and not ip.is_multicast:
+                if host_ip and str(ip) == host_ip:
+                    raise RuntimeError("代理出口与本机公网 IP 相同，已拒绝")
+                return str(ip), max(1, int((time.monotonic() - started) * 1000))
+        except RuntimeError:
+            raise
+        except (ValueError, OSError, subprocess.TimeoutExpired):
+            continue
+    raise RuntimeError(f"无法通过上游代理 {scheme}://{host}:{port} 确认公网出口 IP")
+
+
+def probe_node(node: dict[str, Any]) -> tuple[str, int]:
+    if node_transport(node) == "proxy":
+        return probe_proxy(node)
+    return probe_tunnel(node)
 
 
 def probe_tunnel(node: dict[str, Any]) -> tuple[str, int]:
@@ -2371,7 +2926,7 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         for n in to_test:
             if n["id"] != active_openvpn_node_id:
                 probe_copy = dict(n)
-                futures[executor.submit(probe_tunnel, probe_copy)] = (n, probe_copy)
+                futures[executor.submit(probe_node, probe_copy)] = (n, probe_copy)
         for future in concurrent.futures.as_completed(futures):
             node, probe_copy = futures[future]
             resolved_meta: dict[str, Any] = {}
@@ -2487,7 +3042,7 @@ def record_connection_result(
         write_json(NODES_FILE, sort_all_nodes(nodes))
 
 def connect_node(node_id: str) -> str:
-    global active_openvpn_process, active_openvpn_node_id, is_connecting
+    global active_openvpn_process, active_openvpn_node_id, active_node_transport, is_connecting
     with lock:
         if is_connecting:
             print("[连接] 正在建立其他连接中，跳过此请求", flush=True)
@@ -2502,43 +3057,68 @@ def connect_node(node_id: str) -> str:
         if not stored_node:
             raise ValueError(f"Node not found: {node_id}")
         node = dict(stored_node)
-        
-        set_state(active_node_latency="获取配置", last_check_message="正在准备并校验 OpenVPN 节点配置...")
-        try:
-            config_text = ensure_node_config(node)
-        except Exception as exc:
-            record_connection_result(node_id, str(exc))
-            raise
+        transport = node_transport(node)
         resolved_meta: dict[str, Any] = {}
-        if not parse_int(stored_node.get("remote_port")) and parse_int(node.get("remote_port")) > 0:
-            resolved_meta["remote_port"] = parse_int(node["remote_port"])
-        if (not stored_node.get("proto") or stored_node.get("proto") == "unknown") and node.get("proto") not in ("", "unknown", None):
-            resolved_meta["proto"] = node["proto"]
 
-        set_state(active_node_latency="清理连接", last_check_message="正在关闭与清理旧的 VPN 连接及网卡...")
-        stop_active_openvpn()
+        if transport == "proxy":
+            host = str(node.get("ip") or node.get("remote_host") or "").strip()
+            port = parse_int(node.get("remote_port"))
+            scheme = str(node.get("proxy_scheme") or node.get("proto") or "socks5").strip().lower()
+            if scheme == "https":
+                scheme = "http"
+            if scheme not in ("socks5", "http") or not is_public_ipv4(host) or not (1 <= port <= 65535):
+                err = f"Invalid upstream proxy node: {scheme}://{host}:{port}"
+                record_connection_result(node_id, err)
+                raise RuntimeError(err)
 
-        set_state(active_node_latency="写入配置", last_check_message="正在写入 OpenVPN 节点配置文件...")
-        config_path = Path(node["config_file"])
-        try:
-            CONFIG_DIR.mkdir(exist_ok=True, parents=True)
-            write_private_config(config_path, config_text)
-        except Exception as e:
-            raise RuntimeError(f"Failed to write configuration: {e}")
+            set_state(active_node_latency="清理连接", last_check_message="正在关闭旧连接并切换至上游代理链...")
+            stop_active_openvpn()
+            proxy_server.set_active_upstream({
+                "scheme": scheme,
+                "host": host,
+                "port": port,
+                "username": str(node.get("proxy_user") or ""),
+                "password": str(node.get("proxy_pass") or ""),
+            })
+            active_openvpn_node_id = node_id
+            active_node_transport = "proxy"
+        else:
+            set_state(active_node_latency="获取配置", last_check_message="正在准备并校验 OpenVPN 节点配置...")
+            try:
+                config_text = ensure_node_config(node)
+            except Exception as exc:
+                record_connection_result(node_id, str(exc))
+                raise
+            if not parse_int(stored_node.get("remote_port")) and parse_int(node.get("remote_port")) > 0:
+                resolved_meta["remote_port"] = parse_int(node["remote_port"])
+            if (not stored_node.get("proto") or stored_node.get("proto") == "unknown") and node.get("proto") not in ("", "unknown", None):
+                resolved_meta["proto"] = node["proto"]
 
-        set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
-        ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
-        if not ok or process is None:
-            record_connection_result(node_id, message)
-            log_to_json("ERROR", "VPN", f"连接节点 {node_id} 失败: {message}")
-            set_state(active_openvpn_node_id="", is_connecting=False, active_node_latency="无活动连接", last_check_message=f"连接失败: {message}")
-            raise RuntimeError(message)
+            set_state(active_node_latency="清理连接", last_check_message="正在关闭与清理旧的 VPN 连接及网卡...")
+            stop_active_openvpn()
+
+            set_state(active_node_latency="写入配置", last_check_message="正在写入 OpenVPN 节点配置文件...")
+            config_path = Path(node["config_file"])
+            try:
+                CONFIG_DIR.mkdir(exist_ok=True, parents=True)
+                write_private_config(config_path, config_text)
+            except Exception as e:
+                raise RuntimeError(f"Failed to write configuration: {e}")
+
+            set_state(active_node_latency="启动核心", last_check_message="正在启动 OpenVPN Core 核心服务并建立连接...")
+            ok, message, process = run_openvpn_until_ready(str(node["config_file"]), keep_alive=True, route_nopull=True)
+            if not ok or process is None:
+                record_connection_result(node_id, message)
+                log_to_json("ERROR", "VPN", f"连接节点 {node_id} 失败: {message}")
+                set_state(active_openvpn_node_id="", is_connecting=False, active_node_latency="无活动连接", last_check_message=f"连接失败: {message}")
+                raise RuntimeError(message)
+                
+            active_openvpn_process = process
+            active_openvpn_node_id = node_id
+            active_node_transport = "openvpn"
             
-        active_openvpn_process = process
-        active_openvpn_node_id = node_id
-        
-        set_state(active_node_latency="配置路由", last_check_message="正在配置策略路由规则与流量转发...")
-        setup_policy_routing("tun0")
+            set_state(active_node_latency="配置路由", last_check_message="正在配置策略路由规则与流量转发...")
+            setup_policy_routing("tun0")
         
         global last_active_ping_time, last_active_latency
         last_active_ping_time = time.time()
@@ -2589,9 +3169,12 @@ def connect_node(node_id: str) -> str:
                 is_connecting=False,
             )
             raise RuntimeError(error_msg)
-        latency_str = f"{last_active_latency} ms" if last_active_latency > 0 else "检测超时"
+        latency_str = f"{last_active_latency} ms" if last_active_latency > 0 else f"{proxy_res['latency_ms']} ms"
         set_state(active_openvpn_node_id=node_id, is_connecting=False, last_check_message=f"Connected {node_id}", active_node_latency=latency_str)
-        log_to_json("INFO", "VPN", f"节点 {node_id} 连接成功，出口网卡 tun0 已启用")
+        if transport == "proxy":
+            log_to_json("INFO", "VPN", f"上游代理节点 {node_id} 已启用，本地代理链式转发中")
+        else:
+            log_to_json("INFO", "VPN", f"节点 {node_id} 连接成功，出口网卡 tun0 已启用")
         return f"Connected {node_id}"
     finally:
         with lock:
@@ -2700,7 +3283,8 @@ def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | Non
             "probe_status", "probe_message", "latency_ms", "probed_at", "last_probe_at",
             "probe_successes", "probe_failures", "consecutive_failures",
             "last_success_at", "last_failure_at", "owner", "asn", "as_name",
-            "location", "ip_type", "quality", "purity_score", "purity_status", "exit_ip",
+            "location", "ip_type", "quality", "is_proxy", "is_hosting", "is_mobile",
+            "purity_score", "purity_status", "exit_ip",
             "purity_reasons", "exit_country", "exit_verified_at",
         ):
             if key in previous:
@@ -2788,10 +3372,10 @@ def merge_catalog(candidates: list[dict[str, Any]], current: list[dict[str, Any]
 def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None,
                           refresh: bool = True) -> str:
     ensure_dirs()
-    if active_openvpn_node_id and not active_openvpn_running() and not is_connecting:
+    if active_openvpn_node_id and not active_node_running() and not is_connecting:
         failed_id = active_openvpn_node_id
         stop_active_openvpn()
-        record_connection_result(failed_id, "OpenVPN 进程已退出")
+        record_connection_result(failed_id, "活动连接已退出")
 
     candidates = []
     if refresh or force or country_filter:
@@ -2807,7 +3391,7 @@ def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None
         write_json(NODES_FILE, sort_all_nodes(current))
 
     def connect_if_needed(nodes: list[dict[str, Any]]) -> None:
-        if not active_openvpn_running() and not is_connecting and any(node_ready(n) for n in nodes):
+        if not active_node_running() and not is_connecting and any(node_ready(n) for n in nodes):
             auto_switch_node()
 
     connect_if_needed(current)
@@ -3947,6 +4531,9 @@ const translateSource = s => {
   if (normalized === "publicvpnlist") return "PublicVPNList";
   if (normalized === "vpngate_pool") return "VPNGatePool";
   if (normalized === "autoovpn") return "AutoOVPN";
+  if (normalized === "monosans") return "Monosans";
+  if (normalized === "proxyscrape") return "ProxyScrape";
+  if (normalized === "proxifly") return "Proxifly";
   if (normalized === "vpngate") return "VPNGate";
   return s || "VPNGate";
 };
@@ -3954,7 +4541,12 @@ const translateSource = s => {
 const displaySource = n => {
   const source = translateSource(n && n.source);
   const upstream = String(n && n.upstream_source || "").trim();
-  return source === "PublicVPNList" && upstream ? `${source} / ${upstream}` : source;
+  const baseLabel = source === "PublicVPNList" && upstream ? `${source} / ${upstream}` : source;
+  if (n && n.transport === "proxy") {
+    const scheme = String(n.proxy_scheme || n.proto || "proxy").toUpperCase();
+    return `${baseLabel} (${scheme})`;
+  }
+  return baseLabel;
 };
 
 const nodeCountry = n => n.exit_country || n.country || n.country_short || "";
@@ -4547,15 +5139,24 @@ setInterval(async () => {
 </body></html>"""
 
 def check_proxy_health() -> dict[str, Any]:
-    if sys.platform.startswith("linux") and not Path("/sys/class/net/tun0").exists():
+    if active_node_transport == "proxy":
+        if proxy_server.get_active_upstream() is None:
+            return {"ok": False, "error": "Upstream proxy is not configured."}
+    elif sys.platform.startswith("linux") and not Path("/sys/class/net/tun0").exists():
         return {"ok": False, "error": "VPN interface tun0 is not active."}
     try:
         ip, latency = measure_exit_ip()
-        info = enrich_exit_ip(ip)
+        if active_node_transport == "proxy":
+            host_ip = get_host_public_ip()
+            if host_ip and ip == host_ip:
+                return {"ok": False, "ip": ip, "error": "Proxy egress matched host IP."}
+        allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and active_node_transport != "proxy")
+        info = enrich_exit_ip(ip, allow_proxy_flag=allow_proxy)
     except Exception as exc:
         return {"ok": False, "error": f"Proxy egress test failed: {exc}"}
     info["latency_ms"] = latency
-    info["ok"] = node_quality_allowed(info)
+    effective = {**info, "transport": active_node_transport or "openvpn"}
+    info["ok"] = node_quality_allowed(effective)
     if not info["ok"]:
         reasons = ", ".join(info.get("purity_reasons") or []) or "quality_policy"
         info["error"] = f"Exit IP quality rejected: {reasons}. Minimum purity score: {MIN_PURITY_SCORE}"
@@ -4630,7 +5231,7 @@ def active_node_pinger() -> None:
     global active_openvpn_node_id, is_connecting
     while True:
         try:
-            if active_openvpn_running() and active_openvpn_node_id:
+            if active_node_running() and active_openvpn_node_id:
                 nodes = read_json(NODES_FILE, [])
                 node = next((n for n in nodes if n.get("id") == active_openvpn_node_id), None)
                 if node:
@@ -5014,9 +5615,23 @@ def main() -> None:
             "vpngate_pool_cdn_base": VPNGATE_POOL_CDN_BASE,
             "vpngate_pool_raw_base": VPNGATE_POOL_RAW_BASE,
             "vpngate_pool_limit": VPNGATE_POOL_LIMIT,
+            "vpngate_pool_only_verified": VPNGATE_POOL_ONLY_VERIFIED,
             "autoovpn_enabled": AUTOOVPN_ENABLED,
             "autoovpn_url": AUTOOVPN_URL,
             "autoovpn_fallback_url": AUTOOVPN_FALLBACK_URL,
+            "proxy_pool_enabled": PROXY_POOL_ENABLED,
+            "proxy_test_timeout_seconds": PROXY_TEST_TIMEOUT_SECONDS,
+            "monosans_enabled": MONOSANS_ENABLED,
+            "monosans_url": MONOSANS_URL,
+            "monosans_limit": MONOSANS_LIMIT,
+            "proxyscrape_enabled": PROXYSCRAPE_ENABLED,
+            "proxyscrape_url": PROXYSCRAPE_URL,
+            "proxyscrape_limit": PROXYSCRAPE_LIMIT,
+            "proxifly_enabled": PROXIFLY_ENABLED,
+            "proxifly_socks5_url": PROXIFLY_SOCKS5_URL,
+            "proxifly_https_url": PROXIFLY_HTTPS_URL,
+            "proxifly_limit": PROXIFLY_LIMIT,
+            "allow_openvpn_proxy_flag": ALLOW_OPENVPN_PROXY_FLAG,
             "ip_info_fallback_url": vpn_utils.IP_INFO_FALLBACK_URL,
             "ip_info_fallback_workers": vpn_utils.IP_INFO_FALLBACK_WORKERS,
             "max_node_list": MAX_NODE_LIST,

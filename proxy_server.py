@@ -1,11 +1,41 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+import base64
 import select
 import socket
 import threading
 import urllib.parse
 import time
 from typing import Any
+
+_upstream_lock = threading.RLock()
+_active_upstream: dict[str, Any] | None = None
+
+
+def set_active_upstream(upstream: dict[str, Any] | None) -> None:
+    """Switch outbound gateway between OpenVPN tun0 (None) and an upstream proxy."""
+    global _active_upstream
+    with _upstream_lock:
+        if not upstream:
+            _active_upstream = None
+            return
+        scheme = str(upstream.get("scheme") or "").strip().lower()
+        host = str(upstream.get("host") or "").strip()
+        port = parse_int(upstream.get("port"))
+        if scheme not in ("socks5", "http") or not host or not (1 <= port <= 65535):
+            raise ValueError(f"Invalid upstream proxy configuration: {upstream!r}")
+        _active_upstream = {
+            "scheme": scheme,
+            "host": host,
+            "port": port,
+            "username": str(upstream.get("username") or ""),
+            "password": str(upstream.get("password") or ""),
+        }
+
+
+def get_active_upstream() -> dict[str, Any] | None:
+    with _upstream_lock:
+        return dict(_active_upstream) if _active_upstream else None
 
 def parse_int(value: Any) -> int:
     try:
@@ -112,8 +142,130 @@ def resolve_dns_over_tun0(host: str, dns_server: str = "8.8.8.8", timeout: float
         offset += rdlength
     return None
 
+def _connect_via_socks5(
+    upstream: dict[str, Any],
+    target_host: str,
+    target_port: int,
+    timeout: float,
+) -> socket.socket:
+    sock = socket.create_connection((upstream["host"], int(upstream["port"])), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        username = str(upstream.get("username") or "")
+        password = str(upstream.get("password") or "")
+        if username or password:
+            sock.sendall(b"\x05\x02\x00\x02")
+        else:
+            sock.sendall(b"\x05\x01\x00")
+        ver, method = recv_exact(sock, 2)
+        if ver != 5 or method == 0xFF:
+            raise OSError(f"Upstream SOCKS5 rejected auth methods: ver={ver}, method={method}")
+        if method == 0x02:
+            u_bytes = username.encode("utf-8")
+            p_bytes = password.encode("utf-8")
+            if len(u_bytes) > 255 or len(p_bytes) > 255:
+                raise OSError("Upstream SOCKS5 credentials too long")
+            sock.sendall(b"\x01" + bytes([len(u_bytes)]) + u_bytes + bytes([len(p_bytes)]) + p_bytes)
+            auth_ver, auth_status = recv_exact(sock, 2)
+            if auth_ver != 1 or auth_status != 0:
+                raise OSError(f"Upstream SOCKS5 authentication failed: status={auth_status}")
+        elif method != 0x00:
+            raise OSError(f"Unsupported upstream SOCKS5 auth method: {method}")
+
+        addr_payload: bytes
+        try:
+            addr_payload = b"\x01" + socket.inet_pton(socket.AF_INET, target_host)
+        except OSError:
+            try:
+                addr_payload = b"\x04" + socket.inet_pton(socket.AF_INET6, target_host)
+            except OSError:
+                host_bytes = target_host.encode("idna")
+                if not host_bytes or len(host_bytes) > 255:
+                    raise OSError("Invalid target hostname for SOCKS5")
+                addr_payload = b"\x03" + bytes([len(host_bytes)]) + host_bytes
+
+        sock.sendall(b"\x05\x01\x00" + addr_payload + int(target_port).to_bytes(2, "big"))
+        r_ver, rep, _, atyp = recv_exact(sock, 4)
+        if r_ver != 5:
+            raise OSError(f"Invalid SOCKS5 reply version: {r_ver}")
+        if atyp == 1:
+            recv_exact(sock, 4)
+        elif atyp == 3:
+            recv_exact(sock, recv_exact(sock, 1)[0])
+        elif atyp == 4:
+            recv_exact(sock, 16)
+        else:
+            raise OSError(f"Invalid SOCKS5 reply address type: {atyp}")
+        recv_exact(sock, 2)
+        if rep != 0:
+            raise OSError(f"Upstream SOCKS5 connect failed: rep={rep}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def _connect_via_http_connect(
+    upstream: dict[str, Any],
+    target_host: str,
+    target_port: int,
+    timeout: float,
+) -> socket.socket:
+    if any(ch in target_host for ch in ("\r", "\n", " ")):
+        raise OSError("Invalid target host for HTTP CONNECT")
+    sock = socket.create_connection((upstream["host"], int(upstream["port"])), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        formatted_host = f"[{target_host}]" if ":" in target_host else target_host
+        authority = f"{formatted_host}:{int(target_port)}"
+        req_lines = [
+            f"CONNECT {authority} HTTP/1.1",
+            f"Host: {authority}",
+            "Proxy-Connection: keep-alive",
+        ]
+        username = str(upstream.get("username") or "")
+        password = str(upstream.get("password") or "")
+        if username or password:
+            token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+            req_lines.append(f"Proxy-Authorization: Basic {token}")
+        sock.sendall(("\r\n".join(req_lines) + "\r\n\r\n").encode("iso-8859-1"))
+
+        header = b""
+        while b"\r\n\r\n" not in header and len(header) < 16384:
+            chunk = sock.recv(1)
+            if not chunk:
+                break
+            header += chunk
+        if b"\r\n\r\n" not in header:
+            raise OSError("Incomplete HTTP CONNECT response from upstream proxy")
+        status_line = header.split(b"\r\n", 1)[0].decode("iso-8859-1", errors="replace")
+        parts = status_line.split(" ", 2)
+        code = parse_int(parts[1]) if len(parts) >= 2 else 0
+        if not (200 <= code < 300):
+            raise OSError(f"Upstream HTTP CONNECT rejected target: {status_line}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
 def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.socket:
     host, port = address
+    upstream = get_active_upstream()
+    if upstream is not None:
+        scheme = upstream.get("scheme")
+        if scheme == "socks5":
+            return _connect_via_socks5(upstream, host, port, timeout)
+        if scheme == "http":
+            return _connect_via_http_connect(upstream, host, port, timeout)
+        raise OSError(f"Unsupported upstream proxy scheme: {scheme!r}")
+
     resolved_ip = resolve_dns_over_tun0(host)
     if resolved_ip:
         host = resolved_ip

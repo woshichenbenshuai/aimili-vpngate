@@ -35,25 +35,40 @@ services:
       VPNGATE_POOL_CDN_BASE: https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@{commit}/{path}
       VPNGATE_POOL_RAW_BASE: https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/{commit}/{path}
       VPNGATE_POOL_LIMIT: "0"
+      VPNGATE_POOL_ONLY_VERIFIED: "1"
       VPNGATE_POOL_MAX_CATALOG_BYTES: "33554432"
       AUTOOVPN_ENABLED: "1"
       AUTOOVPN_URL: https://raw.githubusercontent.com/9xN/auto-ovpn/main/json/data.json
       AUTOOVPN_FALLBACK_URL: https://cdn.jsdelivr.net/gh/9xN/auto-ovpn@main/json/data.json
+      PROXY_POOL_ENABLED: "1"
+      PROXY_TEST_TIMEOUT_SECONDS: "8"
+      MONOSANS_ENABLED: "1"
+      MONOSANS_URL: https://raw.githubusercontent.com/monosans/proxy-list/main/proxies.json
+      MONOSANS_FALLBACK_URL: https://cdn.jsdelivr.net/gh/monosans/proxy-list@main/proxies.json
+      MONOSANS_LIMIT: "0"
+      PROXYSCRAPE_ENABLED: "1"
+      PROXYSCRAPE_URL: "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json"
+      PROXYSCRAPE_LIMIT: "400"
+      PROXIFLY_ENABLED: "0"
+      PROXIFLY_SOCKS5_URL: https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.json
+      PROXIFLY_HTTPS_URL: https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/https/data.json
+      PROXIFLY_LIMIT: "800"
       IP_INFO_FALLBACK_URL: "https://ipwho.is/{ip}"
       IP_INFO_FALLBACK_WORKERS: "4"
       MAX_NODE_LIST: "0"
       MAX_TEST_NODES: "20"
       MAX_TEST_WORKERS: "10"
-      MAINTENANCE_PROBE_NODES: "120"
-      TARGET_VALID_NODES: "60"
-      TARGET_VALID_COUNTRIES: "30"
+      MAINTENANCE_PROBE_NODES: "160"
+      TARGET_VALID_NODES: "100"
+      TARGET_VALID_COUNTRIES: "50"
       REFILL_INTERVAL_SECONDS: "90"
       NODE_RETENTION_SECONDS: "86400"
       MAX_SCAN_ROWS: "1000"
       ACCEPTED_EXIT_IP_TYPES: residential,mobile
       MIN_PURITY_SCORE: "70"
+      ALLOW_OPENVPN_PROXY_FLAG: "0"
       PROBE_RECHECK_INTERVAL_SECONDS: "21600"
-      SOURCE_PROBE_ORDER: AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist
+      SOURCE_PROBE_ORDER: Monosans,ProxyScrape,AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly
       MAX_NODE_SESSIONS: "30"
       MAX_NODE_PING: "350"
       MIN_NODE_SPEED: "1000000"

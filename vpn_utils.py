@@ -67,7 +67,11 @@ COUNTRY_CODES = {
     "US": "美国", "UY": "乌拉圭", "UZ": "乌兹别克斯坦", "VC": "圣文森特和格林纳丁斯",
     "VE": "委内瑞拉", "VG": "英属维尔京群岛", "VI": "美属维尔京群岛", "VN": "越南",
     "WS": "萨摩亚", "XK": "科索沃", "YE": "也门", "ZA": "南非", "ZM": "赞比亚",
-    "ZW": "津巴布韦",
+    "ZW": "津巴布韦", "AW": "阿鲁巴", "BI": "布隆迪", "CF": "中非", "CW": "库拉索",
+    "ER": "厄立特里亚", "GF": "法属圭亚那", "GP": "瓜德罗普", "GQ": "赤道几内亚",
+    "GW": "几内亚比绍", "KM": "科摩罗", "KP": "朝鲜", "MQ": "马提尼克",
+    "SB": "所罗门群岛", "ST": "圣多美和普林西比", "SX": "荷属圣马丁",
+    "TC": "特克斯和凯科斯群岛", "TD": "乍得", "TO": "汤加", "VU": "瓦努阿图",
 }
 
 COUNTRY_TRANSLATIONS = {
@@ -220,6 +224,68 @@ COUNTRY_TRANSLATIONS = {
     "Monaco": "摩纳哥",
     "San Marino": "圣马力诺",
     "Kosovo": "科索沃",
+    "Comoros": "科摩罗",
+    "Equatorial Guinea": "赤道几内亚",
+    "Solomon Islands": "所罗门群岛",
+    "Curacao": "库拉索",
+    "Curaçao": "库拉索",
+    "Guadeloupe": "瓜德罗普",
+    "Martinique": "马提尼克",
+    "Reunion": "留尼汪",
+    "Réunion": "留尼汪",
+    "French Guiana": "法属圭亚那",
+    "French Polynesia": "法属波利尼西亚",
+    "New Caledonia": "新喀里多尼亚",
+    "Aruba": "阿鲁巴",
+    "Peru": "秘鲁",
+    "Costa Rica": "哥斯达黎加",
+    "Bangladesh": "孟加拉国",
+    "Belarus": "白俄罗斯",
+    "Bulgaria": "保加利亚",
+    "Croatia": "克罗地亚",
+    "Estonia": "爱沙尼亚",
+    "Latvia": "拉脱维亚",
+    "Lithuania": "立陶宛",
+    "Serbia": "塞尔维亚",
+    "Slovakia": "斯洛伐克",
+    "Slovenia": "斯洛文尼亚",
+    "Madagascar": "马达加斯加",
+    "Cameroon": "喀麦隆",
+    "Ivory Coast": "科特迪瓦",
+    "Côte d'Ivoire": "科特迪瓦",
+    "Cote d'Ivoire": "科特迪瓦",
+    "Myanmar": "缅甸",
+    "Afghanistan": "阿富汗",
+    "Libya": "利比亚",
+    "Angola": "安哥拉",
+    "Mozambique": "莫桑比克",
+    "Namibia": "纳米比亚",
+    "Botswana": "博茨瓦纳",
+    "Zambia": "赞比亚",
+    "Rwanda": "卢旺达",
+    "Malawi": "马拉维",
+    "Burundi": "布隆迪",
+    "Benin": "贝宁",
+    "Togo": "多哥",
+    "Burkina Faso": "布基纳法索",
+    "Mali": "马里",
+    "Niger": "尼日尔",
+    "Chad": "乍得",
+    "Gabon": "加蓬",
+    "Guinea": "几内亚",
+    "Sierra Leone": "塞拉利昂",
+    "Liberia": "利比里亚",
+    "Gambia": "冈比亚",
+    "Mauritania": "毛里塔尼亚",
+    "Sudan": "苏丹",
+    "Somalia": "索马里",
+    "Djibouti": "吉布提",
+    "Seychelles": "塞舌尔",
+    "Maldives": "马尔代夫",
+    "Bhutan": "不丹",
+    "Fiji": "斐济",
+    "Papua New Guinea": "巴布亚新几内亚",
+    "Haiti": "海地",
 }
 
 def get_upstream_proxy() -> tuple[str | None, str | None, int | None]:
@@ -506,6 +572,9 @@ def fetch_ipwhois_info(ip: str) -> dict[str, Any] | None:
             "exit_country": country,
             "ip_type": ip_type,
             "quality": quality,
+            "is_proxy": proxy,
+            "is_hosting": hosting,
+            "is_mobile": False,
             "ip_info_source": "ipwho.is",
         }
     except Exception as exc:
@@ -524,7 +593,12 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         ip = node.get("ip") or node.get("remote_host")
         if not ip:
             continue
-        if ip in cache and "exit_country" in cache[ip] and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600:
+        if (
+            ip in cache
+            and "exit_country" in cache[ip]
+            and "is_hosting" in cache[ip]
+            and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600
+        ):
             node.update(cache[ip])
         else:
             if ip not in ips_to_query:
@@ -584,6 +658,9 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                         "exit_country": country,
                         "ip_type": ip_type,
                         "quality": quality,
+                        "is_proxy": bool(item.get("proxy")),
+                        "is_hosting": bool(item.get("hosting")),
+                        "is_mobile": bool(item.get("mobile")),
                         "cached_at": now,
                     }
         except Exception as e:

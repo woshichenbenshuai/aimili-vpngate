@@ -125,6 +125,9 @@ class NodeLifecycleTests(unittest.TestCase):
              patch.object(manager, "fetch_vpngate_mirror_urls", return_value=[]), \
              patch.object(manager, "fetch_autoovpn_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_vpngate_pool_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_monosans_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_proxyscrape_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_proxifly_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=stream.getvalue()), \
              patch.object(manager, "cached_nodes", return_value=[]), \
              patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
@@ -533,6 +536,9 @@ class MultiSourceTests(unittest.TestCase):
         with patch.object(manager, "fetch_publicvpnlist_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_autoovpn_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_vpngate_pool_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_monosans_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_proxyscrape_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_proxifly_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=primary_csv), \
              patch.object(manager, "fetch_vpngate_mirror_urls", return_value=["http://150.40.105.12:29202/api/iphone/"]), \
              patch.object(manager, "fetch_text_url", return_value=mirror_csv), \
@@ -720,10 +726,28 @@ class MultiSourceTests(unittest.TestCase):
             "VPNGATE_POOL_CDN_BASE": manager.VPNGATE_POOL_CDN_BASE,
             "VPNGATE_POOL_RAW_BASE": manager.VPNGATE_POOL_RAW_BASE,
             "VPNGATE_POOL_LIMIT": str(manager.VPNGATE_POOL_LIMIT),
+            "VPNGATE_POOL_ONLY_VERIFIED": "1",
             "VPNGATE_POOL_MAX_CATALOG_BYTES": str(manager.VPNGATE_POOL_MAX_CATALOG_BYTES),
             "AUTOOVPN_ENABLED": "1",
             "AUTOOVPN_URL": manager.AUTOOVPN_URL,
             "AUTOOVPN_FALLBACK_URL": manager.AUTOOVPN_FALLBACK_URL,
+            "PROXY_POOL_ENABLED": "1",
+            "PROXY_TEST_TIMEOUT_SECONDS": str(manager.PROXY_TEST_TIMEOUT_SECONDS),
+            "MONOSANS_ENABLED": "1",
+            "MONOSANS_URL": manager.MONOSANS_URL,
+            "MONOSANS_FALLBACK_URL": manager.MONOSANS_FALLBACK_URL,
+            "MONOSANS_LIMIT": str(manager.MONOSANS_LIMIT),
+            "PROXYSCRAPE_ENABLED": "1",
+            "PROXYSCRAPE_URL": manager.PROXYSCRAPE_URL,
+            "PROXYSCRAPE_LIMIT": str(manager.PROXYSCRAPE_LIMIT),
+            "PROXIFLY_ENABLED": "0",
+            "PROXIFLY_SOCKS5_URL": manager.PROXIFLY_SOCKS5_URL,
+            "PROXIFLY_HTTPS_URL": manager.PROXIFLY_HTTPS_URL,
+            "PROXIFLY_LIMIT": str(manager.PROXIFLY_LIMIT),
+            "MAINTENANCE_PROBE_NODES": str(manager.MAINTENANCE_PROBE_NODES),
+            "TARGET_VALID_NODES": str(manager.TARGET_VALID_NODES),
+            "TARGET_VALID_COUNTRIES": str(manager.TARGET_VALID_COUNTRIES),
+            "ALLOW_OPENVPN_PROXY_FLAG": "0",
         }
         for key, value in expected_pairs.items():
             self.assertIn(f"{key}={value}", dockerfile)
@@ -731,8 +755,269 @@ class MultiSourceTests(unittest.TestCase):
                 f'{key}: "{value}"' in compose or f"{key}: {value}" in compose,
                 f"Missing or mismatched {key} in docker-compose.yml",
             )
-        self.assertIn("VPNGatePool", dockerfile)
-        self.assertIn("VPNGatePool", compose)
+        for token in ("Monosans", "ProxyScrape", "VPNGatePool"):
+            self.assertIn(token, dockerfile)
+            self.assertIn(token, compose)
+
+    def test_vpngate_pool_only_verified_drops_failed_and_stale_unknown_nodes(self):
+        commit, e_ver, _, _ = self._pool_fixture(ip="198.51.100.10", country_code="DE", country_name="Germany", vpn_status="verified", present=False)
+        _, e_pres, _, _ = self._pool_fixture(ip="198.51.100.11", country_code="FR", country_name="France", vpn_status="unknown", present=True)
+        _, e_fail, _, _ = self._pool_fixture(ip="198.51.100.12", country_code="IT", country_name="Italy", vpn_status="failed", present=False)
+        _, e_stale, _, _ = self._pool_fixture(ip="198.51.100.13", country_code="ES", country_name="Spain", vpn_status="unknown", present=False)
+        with patch.object(manager, "fetch_vpngate_pool_dataset", return_value=(commit, [e_ver, e_pres, e_fail, e_stale])), \
+             patch.object(manager, "VPNGATE_POOL_ONLY_VERIFIED", True):
+            nodes, rejected = manager.fetch_vpngate_pool_candidates({}, set())
+        self.assertEqual({n["ip"] for n in nodes}, {"198.51.100.10", "198.51.100.11"})
+        self.assertEqual(rejected.get("unverified_or_stale"), 2)
+
+        with patch.object(manager, "fetch_vpngate_pool_dataset", return_value=(commit, [e_ver, e_pres, e_fail, e_stale])), \
+             patch.object(manager, "VPNGATE_POOL_ONLY_VERIFIED", False):
+            all_nodes, _ = manager.fetch_vpngate_pool_candidates({}, set())
+        self.assertEqual(len(all_nodes), 4)
+
+    def test_allow_openvpn_proxy_flag_only_relaxes_non_hosting_openvpn_nodes(self):
+        base_ovpn = {"id": "ovpn-1", "ip": "198.51.100.20"}
+        base_proxy = {"id": "prx-1", "ip": "198.51.100.21", "transport": "proxy", "proxy_scheme": "socks5"}
+        residential_proxy_info = {
+            "ip": "203.0.113.50", "exit_country": "德国", "ip_type": "proxy", "quality": "proxy",
+            "is_proxy": True, "is_hosting": False, "is_mobile": False, "owner": "Deutsche Telekom AG",
+        }
+        hosting_proxy_info = dict(residential_proxy_info, is_hosting=True)
+        cloud_proxy_info = dict(residential_proxy_info, owner="Amazon Web Services")
+
+        # Default (ALLOW_OPENVPN_PROXY_FLAG=False): strictly rejected.
+        with patch.object(manager, "ALLOW_OPENVPN_PROXY_FLAG", False):
+            res_strict = manager.finalize_probe_result(base_ovpn, True, "", 25, residential_proxy_info)
+            self.assertEqual(res_strict["probe_status"], "unavailable")
+            self.assertFalse(manager.node_ready({**base_ovpn, **res_strict}))
+
+        # Enabled (ALLOW_OPENVPN_PROXY_FLAG=True): allows non-hosting residential OpenVPN only.
+        with patch.object(manager, "ALLOW_OPENVPN_PROXY_FLAG", True):
+            res_ok = manager.finalize_probe_result(base_ovpn, True, "", 25, residential_proxy_info)
+            self.assertEqual(res_ok["probe_status"], "available")
+            self.assertGreaterEqual(res_ok["purity_score"], manager.MIN_PURITY_SCORE)
+            self.assertTrue(manager.node_ready({**base_ovpn, **res_ok}))
+
+            res_hosting = manager.finalize_probe_result(base_ovpn, True, "", 25, hosting_proxy_info)
+            self.assertEqual(res_hosting["probe_status"], "unavailable")
+
+            res_cloud = manager.finalize_probe_result(base_ovpn, True, "", 25, cloud_proxy_info)
+            self.assertEqual(res_cloud["probe_status"], "unavailable")
+
+            # Proxy-transport nodes must ALWAYS stay strict even when flag is True.
+            res_prx = manager.finalize_probe_result(base_proxy, True, "", 25, residential_proxy_info)
+            self.assertEqual(res_prx["probe_status"], "unavailable")
+            self.assertFalse(manager.node_ready({**base_proxy, **res_prx}))
+
+    def test_monosans_and_proxifly_filter_private_ips_datacenter_asns_and_balance(self):
+        ms_entries = [
+            {
+                "protocol": "socks5", "host": "41.90.1.70", "port": 1080, "timeout": 0.4,
+                "geolocation": {"country": {"iso_code": "KE", "names": {"en": "Kenya"}}},
+                "asn": {"autonomous_system_number": 33771, "autonomous_system_organization": "Safaricom Limited"},
+            },
+            {
+                "protocol": "http", "host": "138.68.1.71", "port": 8080, "timeout": 0.5,
+                "geolocation": {"country": {"iso_code": "DE", "names": {"en": "Germany"}}},
+                "asn": {"autonomous_system_number": 14061, "autonomous_system_organization": "DigitalOcean, LLC"},
+            },
+            {
+                "protocol": "socks5", "host": "127.0.0.1", "port": 1080, "timeout": 0.1,
+                "geolocation": {"country": {"iso_code": "US", "names": {"en": "United States"}}},
+            },
+            {
+                "protocol": "socks5", "host": "198.51.100.70", "port": 1080, "timeout": 0.1,
+                "geolocation": {"country": {"iso_code": "US", "names": {"en": "United States"}}},
+            },
+            {
+                "protocol": "socks4", "host": "177.8.1.72", "port": 1080, "timeout": 0.2,
+                "geolocation": {"country": {"iso_code": "BR", "names": {"en": "Brazil"}}},
+            },
+        ]
+        with patch.object(manager, "fetch_monosans_dataset", return_value=ms_entries):
+            ms_nodes, ms_rej = manager.fetch_monosans_candidates({}, set())
+        self.assertEqual(len(ms_nodes), 1)
+        self.assertEqual(ms_nodes[0]["country"], "肯尼亚")
+        self.assertEqual(ms_nodes[0]["transport"], "proxy")
+        self.assertEqual(ms_nodes[0]["proxy_scheme"], "socks5")
+        self.assertEqual(ms_rej.get("datacenter_asn"), 1)
+        self.assertEqual(ms_rej.get("invalid_record"), 2)
+        self.assertEqual(ms_rej.get("unsupported_protocol"), 1)
+
+        pf_entries = [
+            {"protocol": "socks5", "ip": "179.6.1.80", "port": 1080, "geolocation": {"country": "PE"}},
+            {"protocol": "https", "ip": "105.112.1.81", "port": 8080, "geolocation": {"country": "NG"}},
+            {"protocol": "socks5", "ip": "10.0.0.5", "port": 1080, "geolocation": {"country": "US"}},
+        ]
+        with patch.object(manager, "PROXIFLY_ENABLED", True), \
+             patch.object(manager, "fetch_proxifly_dataset", return_value=pf_entries):
+            pf_nodes, pf_rej = manager.fetch_proxifly_candidates({}, set())
+        self.assertEqual({n["country"] for n in pf_nodes}, {"秘鲁", "尼日利亚"})
+        self.assertEqual({n["proxy_scheme"] for n in pf_nodes}, {"socks5", "http"})
+        self.assertEqual(pf_rej.get("invalid_record"), 1)
+
+        ps_entries = [
+            {
+                "alive": True, "protocol": "socks5", "ssl": True, "ip": "89.230.243.11", "port": 1080,
+                "average_timeout": 850,
+                "ip_data": {"countryCode": "PL", "country": "Poland", "isp": "Play", "as": "AS39603 P4", "hosting": False, "proxy": False},
+            },
+            {
+                "alive": True, "protocol": "http", "ssl": True, "ip": "45.131.118.43", "port": 3128,
+                "average_timeout": 920,
+                "ip_data": {"countryCode": "BA", "country": "Bosnia and Herzegovina", "isp": "BH Telecom", "as": "AS9146 BH", "hosting": False, "proxy": False},
+            },
+            {
+                "alive": True, "protocol": "http", "ssl": False, "ip": "41.90.1.77", "port": 8080,
+                "ip_data": {"countryCode": "KE", "hosting": False, "proxy": False},
+            },
+            {
+                "alive": True, "protocol": "socks5", "ssl": True, "ip": "138.68.1.77", "port": 1080,
+                "ip_data": {"countryCode": "DE", "isp": "DigitalOcean", "hosting": True, "proxy": False},
+            },
+            {
+                "alive": True, "protocol": "socks5", "ssl": True, "ip": "41.90.1.78", "port": 1080,
+                "ip_data": {"countryCode": "KE", "isp": "Safaricom", "hosting": False, "proxy": True},
+            },
+            {
+                "alive": False, "protocol": "socks5", "ssl": True, "ip": "41.90.1.79", "port": 1080,
+                "ip_data": {"countryCode": "KE", "hosting": False, "proxy": False},
+            },
+        ]
+        with patch.object(manager, "fetch_proxyscrape_dataset", return_value=ps_entries):
+            ps_nodes, ps_rej = manager.fetch_proxyscrape_candidates({}, set())
+        self.assertEqual({n["country"] for n in ps_nodes}, {"波兰", "波黑"})
+        self.assertEqual({n["proxy_scheme"] for n in ps_nodes}, {"socks5", "http"})
+        self.assertEqual(ps_rej.get("no_ssl"), 1)
+        self.assertEqual(ps_rej.get("hosting_ip"), 1)
+        self.assertEqual(ps_rej.get("proxy_ip"), 1)
+        self.assertEqual(ps_rej.get("offline"), 1)
+
+    def test_probe_proxy_uses_proxy_url_and_rejects_host_ip_leak(self):
+        node = manager.proxy_entry_to_node(
+            source="monosans", upstream_source="Monosans", scheme="socks5",
+            host="41.90.1.90", port=1080, country_code="KE",
+        )
+        ok_proc = subprocess.CompletedProcess([], 0, stdout="41.90.1.90\n")
+        with patch.object(manager, "get_host_public_ip", return_value="93.184.216.34"), \
+             patch.object(manager.subprocess, "run", return_value=ok_proc) as run:
+            ip, latency = manager.probe_proxy(node)
+        self.assertEqual(ip, "41.90.1.90")
+        self.assertGreaterEqual(latency, 1)
+        cmd = run.call_args.args[0]
+        self.assertIn("--proxy", cmd)
+        self.assertIn("socks5h://41.90.1.90:1080", cmd)
+
+        # Reject if proxy leaks host's own public IP.
+        leak_proc = subprocess.CompletedProcess([], 0, stdout="93.184.216.34\n")
+        with patch.object(manager, "get_host_public_ip", return_value="93.184.216.34"), \
+             patch.object(manager.subprocess, "run", return_value=leak_proc):
+            with self.assertRaisesRegex(RuntimeError, "本机公网 IP"):
+                manager.probe_proxy(node)
+
+    def test_proxy_server_chains_socks5_and_http_connect_and_clears_on_stop(self):
+        import socket
+        import threading
+
+        # 1. Mock SOCKS5 upstream server on loopback
+        received_socks5 = {}
+        s5_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s5_srv.bind(("127.0.0.1", 0))
+        s5_srv.listen(1)
+        s5_port = s5_srv.getsockname()[1]
+
+        def serve_socks5():
+            conn, _ = s5_srv.accept()
+            try:
+                ver_n = manager.proxy_server.recv_exact(conn, 2)
+                manager.proxy_server.recv_exact(conn, ver_n[1])
+                conn.sendall(b"\x05\x00")
+                head = manager.proxy_server.recv_exact(conn, 4)
+                received_socks5["atyp"] = head[3]
+                dlen = manager.proxy_server.recv_exact(conn, 1)[0]
+                received_socks5["host"] = manager.proxy_server.recv_exact(conn, dlen).decode()
+                received_socks5["port"] = int.from_bytes(manager.proxy_server.recv_exact(conn, 2), "big")
+                conn.sendall(b"\x05\x00\x00\x01\x00\x00\x00\x00\x00\x00")
+                conn.sendall(b"HELLO-S5")
+            finally:
+                conn.close()
+                s5_srv.close()
+
+        t1 = threading.Thread(target=serve_socks5, daemon=True)
+        t1.start()
+        try:
+            manager.proxy_server.set_active_upstream({"scheme": "socks5", "host": "127.0.0.1", "port": s5_port})
+            sock = manager.proxy_server.create_connection(("example.com", 443), timeout=5)
+            try:
+                self.assertEqual(sock.recv(8), b"HELLO-S5")
+            finally:
+                sock.close()
+            t1.join(timeout=3)
+            self.assertEqual(received_socks5, {"atyp": 3, "host": "example.com", "port": 443})
+        finally:
+            manager.proxy_server.set_active_upstream(None)
+
+        # 2. Mock HTTP CONNECT upstream server on loopback (verifying byte-accurate boundary)
+        http_req = {}
+        h_srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        h_srv.bind(("127.0.0.1", 0))
+        h_srv.listen(1)
+        h_port = h_srv.getsockname()[1]
+
+        def serve_http():
+            conn, _ = h_srv.accept()
+            try:
+                buf = b""
+                while b"\r\n\r\n" not in buf:
+                    buf += conn.recv(1024)
+                http_req["line"] = buf.split(b"\r\n", 1)[0].decode()
+                conn.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\nFIRST-BYTE")
+            finally:
+                conn.close()
+                h_srv.close()
+
+        t2 = threading.Thread(target=serve_http, daemon=True)
+        t2.start()
+        try:
+            manager.proxy_server.set_active_upstream({"scheme": "http", "host": "127.0.0.1", "port": h_port})
+            sock = manager.proxy_server.create_connection(("example.com", 443), timeout=5)
+            try:
+                self.assertEqual(sock.recv(10), b"FIRST-BYTE")
+            finally:
+                sock.close()
+            t2.join(timeout=3)
+            self.assertEqual(http_req["line"], "CONNECT example.com:443 HTTP/1.1")
+        finally:
+            manager.proxy_server.set_active_upstream(None)
+
+        # 3. connect_node on proxy node sets upstream & stop_active_openvpn clears it
+        proxy_node = manager.proxy_entry_to_node(
+            source="monosans", upstream_source="Monosans", scheme="socks5",
+            host="179.6.1.91", port=1080, country_code="PE",
+        )
+        manager.write_json(manager.NODES_FILE, [proxy_node])
+        fake_health = {
+            "ok": True, "ip": "179.6.1.91", "latency_ms": 40,
+            "ip_type": "residential", "quality": "normal", "owner": "Telefonica del Peru",
+            "exit_country": "秘鲁", "is_proxy": False, "is_hosting": False,
+            "purity_score": 88, "purity_status": "high",
+        }
+        try:
+            with patch.object(manager, "check_proxy_health", return_value=fake_health), \
+                 patch.object(manager.vpn_utils, "ping_latency_ms", return_value=40), \
+                 patch.object(manager, "cleanup_policy_routing"), \
+                 patch.object(manager, "log_to_json"):
+                msg = manager.connect_node(proxy_node["id"])
+            self.assertIn(proxy_node["id"], msg)
+            self.assertEqual(manager.active_node_transport, "proxy")
+            self.assertTrue(manager.active_node_running())
+            self.assertEqual(manager.proxy_server.get_active_upstream()["host"], "179.6.1.91")
+        finally:
+            with patch.object(manager, "cleanup_policy_routing"):
+                manager.stop_active_openvpn()
+        self.assertIsNone(manager.proxy_server.get_active_upstream())
+        self.assertEqual(manager.active_node_transport, "")
+        self.assertFalse(manager.active_node_running())
 
 
 if __name__ == "__main__":
