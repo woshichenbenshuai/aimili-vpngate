@@ -27,6 +27,18 @@ services:
       PUBLICVPNLIST_FILTER_CANDIDATES: "0"
       PUBLICVPNLIST_MAX_CONFIG_BYTES: "262144"
       PUBLICVPNLIST_MAX_COUNTRY_PAGES: "80"
+      VPNGATE_MIRRORS_ENABLED: "1"
+      VPNGATE_MIRRORS_URL: https://www.vpngate.net/en/sites.aspx
+      VPNGATE_MIRROR_LIMIT: "4"
+      VPNGATE_POOL_ENABLED: "1"
+      VPNGATE_POOL_INDEX_URL: https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/latest.json
+      VPNGATE_POOL_CDN_BASE: https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@{commit}/{path}
+      VPNGATE_POOL_RAW_BASE: https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/{commit}/{path}
+      VPNGATE_POOL_LIMIT: "0"
+      VPNGATE_POOL_MAX_CATALOG_BYTES: "33554432"
+      AUTOOVPN_ENABLED: "1"
+      AUTOOVPN_URL: https://raw.githubusercontent.com/9xN/auto-ovpn/main/json/data.json
+      AUTOOVPN_FALLBACK_URL: https://cdn.jsdelivr.net/gh/9xN/auto-ovpn@main/json/data.json
       IP_INFO_FALLBACK_URL: "https://ipwho.is/{ip}"
       IP_INFO_FALLBACK_WORKERS: "4"
       MAX_NODE_LIST: "0"
@@ -41,7 +53,7 @@ services:
       ACCEPTED_EXIT_IP_TYPES: residential,mobile
       MIN_PURITY_SCORE: "70"
       PROBE_RECHECK_INTERVAL_SECONDS: "21600"
-      SOURCE_PROBE_ORDER: AutoOVPN,VPNGate,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist
+      SOURCE_PROBE_ORDER: AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist
       MAX_NODE_SESSIONS: "30"
       MAX_NODE_PING: "350"
       MIN_NODE_SPEED: "1000000"

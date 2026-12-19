@@ -5,6 +5,7 @@ import base64
 from collections import Counter, defaultdict
 from contextlib import contextmanager
 import csv
+import gzip
 import hashlib
 import ipaddress
 import json
@@ -53,6 +54,41 @@ PUBLICVPNLIST_FILTER_CANDIDATES = os.environ.get(
 ).strip().lower() in {"1", "true", "yes", "on"}
 PUBLICVPNLIST_MAX_CONFIG_BYTES = int(os.environ.get("PUBLICVPNLIST_MAX_CONFIG_BYTES", "262144"))
 PUBLICVPNLIST_MAX_COUNTRY_PAGES = int(os.environ.get("PUBLICVPNLIST_MAX_COUNTRY_PAGES", "80"))
+VPNGATE_MIRRORS_ENABLED = os.environ.get("VPNGATE_MIRRORS_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+VPNGATE_MIRRORS_URL = os.environ.get("VPNGATE_MIRRORS_URL", "https://www.vpngate.net/en/sites.aspx")
+VPNGATE_MIRROR_LIMIT = int(os.environ.get("VPNGATE_MIRROR_LIMIT", "4"))
+VPNGATE_POOL_ENABLED = os.environ.get("VPNGATE_POOL_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+VPNGATE_POOL_INDEX_URL = os.environ.get(
+    "VPNGATE_POOL_INDEX_URL",
+    "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/latest.json",
+)
+VPNGATE_POOL_CDN_BASE = os.environ.get(
+    "VPNGATE_POOL_CDN_BASE",
+    "https://cdn.jsdelivr.net/gh/GeorgeXie2333/vpngate-list-mirror@{commit}/{path}",
+)
+VPNGATE_POOL_RAW_BASE = os.environ.get(
+    "VPNGATE_POOL_RAW_BASE",
+    "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/{commit}/{path}",
+)
+VPNGATE_POOL_LIMIT = int(os.environ.get("VPNGATE_POOL_LIMIT", "0"))
+VPNGATE_POOL_MAX_CATALOG_BYTES = int(
+    os.environ.get("VPNGATE_POOL_MAX_CATALOG_BYTES", str(32 * 1024 * 1024))
+)
+AUTOOVPN_ENABLED = os.environ.get("AUTOOVPN_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+AUTOOVPN_URL = os.environ.get(
+    "AUTOOVPN_URL",
+    "https://raw.githubusercontent.com/9xN/auto-ovpn/main/json/data.json",
+)
+AUTOOVPN_FALLBACK_URL = os.environ.get(
+    "AUTOOVPN_FALLBACK_URL",
+    "https://cdn.jsdelivr.net/gh/9xN/auto-ovpn@main/json/data.json",
+)
 MAX_NODE_LIST = int(os.environ.get("MAX_NODE_LIST", "0"))
 MAX_TEST_NODES = int(os.environ.get("MAX_TEST_NODES", "20"))
 MAX_TEST_WORKERS = int(os.environ.get("MAX_TEST_WORKERS", "10"))
@@ -99,7 +135,7 @@ SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "AutoOVPN,VPNGate,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist",
+        "AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist",
     ).split(",")
     if item.strip()
 )
@@ -388,6 +424,17 @@ def get_state() -> dict[str, Any]:
     state.setdefault("publicvpnlist_filter_candidates", PUBLICVPNLIST_FILTER_CANDIDATES)
     state.setdefault("publicvpnlist_max_config_bytes", PUBLICVPNLIST_MAX_CONFIG_BYTES)
     state.setdefault("publicvpnlist_max_country_pages", PUBLICVPNLIST_MAX_COUNTRY_PAGES)
+    state.setdefault("vpngate_mirrors_enabled", VPNGATE_MIRRORS_ENABLED)
+    state.setdefault("vpngate_mirrors_url", VPNGATE_MIRRORS_URL)
+    state.setdefault("vpngate_mirror_limit", VPNGATE_MIRROR_LIMIT)
+    state.setdefault("vpngate_pool_enabled", VPNGATE_POOL_ENABLED)
+    state.setdefault("vpngate_pool_index_url", VPNGATE_POOL_INDEX_URL)
+    state.setdefault("vpngate_pool_cdn_base", VPNGATE_POOL_CDN_BASE)
+    state.setdefault("vpngate_pool_raw_base", VPNGATE_POOL_RAW_BASE)
+    state.setdefault("vpngate_pool_limit", VPNGATE_POOL_LIMIT)
+    state.setdefault("autoovpn_enabled", AUTOOVPN_ENABLED)
+    state.setdefault("autoovpn_url", AUTOOVPN_URL)
+    state.setdefault("autoovpn_fallback_url", AUTOOVPN_FALLBACK_URL)
     state.setdefault("ip_info_fallback_url", vpn_utils.IP_INFO_FALLBACK_URL)
     state.setdefault("ip_info_fallback_workers", vpn_utils.IP_INFO_FALLBACK_WORKERS)
     state.setdefault("max_node_list", MAX_NODE_LIST)
@@ -449,31 +496,509 @@ def parse_vpngate_rows(text: str) -> list[dict[str, str]]:
 def decode_config(encoded: str) -> str:
     return base64.b64decode(encoded.encode("ascii"), validate=False).decode("utf-8", errors="replace")
 
-def fetch_text_url(url: str, timeout: int = 45, accept: str = "text/html,*/*") -> str:
-    request = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": "Mozilla/5.0 vpngate-openvpn-manager/2.0",
-            "Accept": accept,
-        },
-    )
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        return response.read().decode("utf-8", errors="replace")
-
-def fetch_json_url(
+def fetch_bytes_url(
     url: str,
     timeout: int = 45,
     headers: dict[str, str] | None = None,
-) -> Any:
+    max_bytes: int = 0,
+) -> bytes:
     request_headers = {
         "User-Agent": "Mozilla/5.0 vpngate-openvpn-manager/2.0",
-        "Accept": "application/json,*/*",
+        "Accept": "*/*",
+        "Accept-Encoding": "gzip",
     }
     if headers:
         request_headers.update(headers)
     request = urllib.request.Request(url, headers=request_headers)
     with urllib.request.urlopen(request, timeout=timeout) as response:
-        return json.loads(response.read().decode("utf-8", errors="replace"))
+        resp_headers = getattr(response, "headers", None)
+        encoding = str((resp_headers.get("Content-Encoding") if resp_headers else "") or "").strip().lower()
+        if encoding == "gzip":
+            with gzip.GzipFile(fileobj=response) as gz:
+                data = gz.read(max_bytes + 1) if max_bytes > 0 else gz.read()
+        else:
+            data = response.read(max_bytes + 1) if max_bytes > 0 else response.read()
+    if max_bytes > 0 and len(data) > max_bytes:
+        raise RuntimeError(f"Response from {url} exceeded {max_bytes} bytes")
+    return data
+
+
+def fetch_text_url(url: str, timeout: int = 45, accept: str = "text/html,*/*") -> str:
+    return fetch_bytes_url(url, timeout=timeout, headers={"Accept": accept}).decode("utf-8", errors="replace")
+
+
+def fetch_json_url(
+    url: str,
+    timeout: int = 45,
+    headers: dict[str, str] | None = None,
+    max_bytes: int = 0,
+) -> Any:
+    request_headers = {"Accept": "application/json,*/*"}
+    if headers:
+        request_headers.update(headers)
+    raw = fetch_bytes_url(url, timeout=timeout, headers=request_headers, max_bytes=max_bytes)
+    return json.loads(raw.decode("utf-8", errors="replace"))
+
+
+_HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_HEX64_RE = re.compile(r"^[0-9a-f]{64}$")
+_POOL_CONFIG_PATH_RE = re.compile(r"^pool/configs/[0-9a-f]{64}\.json$")
+
+
+def is_safe_public_mirror_url(url: str) -> bool:
+    parsed = urllib.parse.urlsplit(url)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+    host = parsed.hostname.strip().lower().rstrip(".")
+    if not host or host in {"localhost", "vpngate.net", "www.vpngate.net"}:
+        return False
+    if host.endswith((".vpngate.net", ".local", ".internal")):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+        return ip.is_global and not ip.is_multicast
+    except ValueError:
+        return "." in host
+
+
+def parse_vpngate_mirror_urls(html: str, limit: int | None = None) -> list[str]:
+    cap = VPNGATE_MIRROR_LIMIT if limit is None else limit
+    if cap <= 0:
+        return []
+    urls: list[str] = []
+    seen: set[str] = set()
+    pattern = re.compile(r'href=["\'](https?://[^"\']+?/en/?)["\']', re.IGNORECASE)
+    for match in pattern.finditer(html):
+        raw_url = match.group(1).strip()
+        if not is_safe_public_mirror_url(raw_url):
+            continue
+        api_url = re.sub(r"/en/?$", "/api/iphone/", raw_url, flags=re.IGNORECASE)
+        if api_url not in seen:
+            seen.add(api_url)
+            urls.append(api_url)
+            if len(urls) >= cap:
+                break
+    return urls
+
+
+def fetch_vpngate_mirror_urls() -> list[str]:
+    if not VPNGATE_MIRRORS_ENABLED or VPNGATE_MIRROR_LIMIT <= 0:
+        return []
+    html = fetch_text_url(VPNGATE_MIRRORS_URL, timeout=15)
+    return parse_vpngate_mirror_urls(html, VPNGATE_MIRROR_LIMIT)
+
+
+def vpngate_pool_urls(commit: str, rel_path: str) -> list[str]:
+    commit_clean = str(commit or "").strip().lower()
+    rel_clean = str(rel_path or "").strip().lstrip("/")
+    if not _HEX40_RE.fullmatch(commit_clean):
+        raise RuntimeError(f"Invalid VPNGatePool commit SHA: {commit!r}")
+    if not rel_clean or ".." in rel_clean.split("/"):
+        raise RuntimeError(f"Invalid VPNGatePool path: {rel_path!r}")
+    urls: list[str] = []
+    for template in (VPNGATE_POOL_CDN_BASE, VPNGATE_POOL_RAW_BASE):
+        if not template:
+            continue
+        candidate = template.format(commit=commit_clean, path=rel_clean)
+        if candidate not in urls:
+            urls.append(candidate)
+    if not urls:
+        raise RuntimeError("No VPNGatePool download base URL configured")
+    return urls
+
+
+def fetch_vpngate_pool_verified_bytes(
+    commit: str,
+    rel_path: str,
+    expected_bytes: int,
+    expected_sha256: str,
+    max_bytes: int,
+    timeout: int = 30,
+) -> bytes:
+    sha_clean = str(expected_sha256 or "").strip().lower()
+    if not _HEX64_RE.fullmatch(sha_clean):
+        raise RuntimeError(f"Invalid VPNGatePool SHA-256 for {rel_path}")
+    if expected_bytes <= 0 or (max_bytes > 0 and expected_bytes > max_bytes):
+        raise RuntimeError(f"VPNGatePool file size out of range for {rel_path}: {expected_bytes}")
+    last_error: Exception | None = None
+    for url in vpngate_pool_urls(commit, rel_path):
+        try:
+            raw = fetch_bytes_url(
+                url,
+                timeout=timeout,
+                headers={"Accept": "application/json,text/plain,*/*"},
+                max_bytes=max(expected_bytes, max_bytes) if max_bytes > 0 else expected_bytes,
+            )
+            if len(raw) != expected_bytes:
+                raise RuntimeError(
+                    f"VPNGatePool byte length mismatch for {rel_path}: expected {expected_bytes}, got {len(raw)}"
+                )
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest != sha_clean:
+                raise RuntimeError(f"VPNGatePool SHA-256 mismatch for {rel_path}")
+            return raw
+        except Exception as exc:
+            last_error = exc
+    raise RuntimeError(f"VPNGatePool fetch failed for {rel_path}: {last_error}")
+
+
+def fetch_vpngate_pool_dataset() -> tuple[str, list[dict[str, Any]]]:
+    index = fetch_json_url(VPNGATE_POOL_INDEX_URL, timeout=20, max_bytes=65536)
+    if not isinstance(index, dict):
+        raise RuntimeError("VPNGatePool index response was not a JSON object")
+    if index.get("kind") != "vpngate-pool" or index.get("schema_version") != 1:
+        raise RuntimeError(
+            f"Unsupported VPNGatePool index schema: kind={index.get('kind')!r}, version={index.get('schema_version')!r}"
+        )
+    commit = str(index.get("data_commit") or "").strip().lower()
+    if not _HEX40_RE.fullmatch(commit):
+        raise RuntimeError("VPNGatePool index missing valid 40-char data_commit")
+    files = index.get("files")
+    servers_meta = files.get("pool/servers.json") if isinstance(files, dict) else None
+    if not isinstance(servers_meta, dict):
+        raise RuntimeError("VPNGatePool index missing pool/servers.json metadata")
+    raw = fetch_vpngate_pool_verified_bytes(
+        commit=commit,
+        rel_path="pool/servers.json",
+        expected_bytes=parse_int(servers_meta.get("bytes")),
+        expected_sha256=str(servers_meta.get("sha256") or ""),
+        max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES,
+        timeout=45,
+    )
+    payload = json.loads(raw.decode("utf-8"))
+    servers = payload.get("servers") if isinstance(payload, dict) else None
+    if not isinstance(servers, list):
+        raise RuntimeError("VPNGatePool servers.json missing servers array")
+    return commit, [entry for entry in servers if isinstance(entry, dict)]
+
+
+def vpngate_pool_entry_to_node(entry: dict[str, Any], commit: str) -> dict[str, Any]:
+    ip = str(entry.get("ip") or "").strip()
+    if not ip:
+        raise ValueError("Missing IP")
+    cfg = entry.get("config")
+    if not isinstance(cfg, dict):
+        raise ValueError("Missing config descriptor")
+    cfg_path = str(cfg.get("path") or "").strip()
+    cfg_sha256 = str(cfg.get("sha256") or "").strip().lower()
+    cfg_bytes = parse_int(cfg.get("bytes"))
+    ovpn_sha256 = str(entry.get("openvpn_config_sha256") or "").strip().lower()
+    ovpn_bytes = parse_int(entry.get("openvpn_config_bytes"))
+    if not _POOL_CONFIG_PATH_RE.fullmatch(cfg_path):
+        raise ValueError(f"Invalid config path: {cfg_path!r}")
+    if not _HEX64_RE.fullmatch(cfg_sha256) or cfg_bytes <= 0:
+        raise ValueError("Invalid config envelope hash or size")
+    if not _HEX64_RE.fullmatch(ovpn_sha256) or ovpn_bytes <= 0 or ovpn_bytes > PUBLICVPNLIST_MAX_CONFIG_BYTES:
+        raise ValueError("Invalid decoded OpenVPN hash or size")
+
+    country_code = str(entry.get("country_code") or "").strip().upper()
+    country_name = str(entry.get("country_name") or "").strip()
+    country_display = (
+        country_display_name(country_name)
+        or country_display_name(country_code)
+        or country_name
+        or country_code
+    )
+
+    remote_port = 0
+    probe_targets = entry.get("probe_targets")
+    if isinstance(probe_targets, list):
+        for target in probe_targets:
+            if isinstance(target, dict) and parse_int(target.get("port")) > 0:
+                remote_port = parse_int(target.get("port"))
+                break
+
+    vpn_probe = entry.get("vpn_probe") if isinstance(entry.get("vpn_probe"), dict) else {}
+    tcp_probe = entry.get("tcp_probe") if isinstance(entry.get("tcp_probe"), dict) else {}
+    vpn_status = str(vpn_probe.get("status") or "").strip().lower()
+    tcp_status = str(tcp_probe.get("status") or "").strip().lower()
+    present = entry.get("present_in_latest_source") is True
+
+    raw_proto = (
+        vpn_probe.get("protocol")
+        or entry.get("probe_reason")
+        or ("tcp" if remote_port > 0 else "udp")
+    )
+    proto = vpn_utils.normalize_proto(str(raw_proto or ""))
+    if proto not in ("tcp", "udp"):
+        proto = "tcp" if remote_port > 0 else "udp"
+
+    if vpn_status == "verified":
+        upstream_fresh = True
+        upstream_successes_7d = 3 if present else 2
+    elif (tcp_status == "reachable" or present) and vpn_status != "failed":
+        upstream_fresh = True
+        upstream_successes_7d = 1
+    elif vpn_status != "failed":
+        upstream_fresh = False
+        upstream_successes_7d = 1
+    else:
+        upstream_fresh = False
+        upstream_successes_7d = 0
+
+    node_id = safe_name(
+        "_".join(["VGP", country_code or "XX", ip, str(remote_port), proto, ovpn_sha256[:8]])
+    )
+    config_path = CONFIG_DIR / f"{node_id}.ovpn"
+    return {
+        "id": node_id,
+        "source": "vpngate_pool",
+        "upstream_source": "VPNGatePool",
+        "country": country_display,
+        "country_short": country_code,
+        "host_name": str(entry.get("hostname") or ""),
+        "ip": ip,
+        "score": parse_int(entry.get("score")),
+        "ping": parse_int(entry.get("ping_ms")),
+        "speed": parse_int(entry.get("speed_bps")) // 8,
+        "sessions": parse_int(entry.get("num_vpn_sessions")),
+        "owner": "",
+        "asn": "",
+        "as_name": "",
+        "location": "",
+        "ip_type": "",
+        "quality": "",
+        "latency_ms": 0,
+        "config_file": str(config_path),
+        "config_text": "",
+        "config_available": True,
+        "config_hash": ovpn_sha256,
+        "vpngate_pool_commit": commit,
+        "vpngate_pool_config_path": cfg_path,
+        "vpngate_pool_config_sha256": cfg_sha256,
+        "vpngate_pool_config_bytes": cfg_bytes,
+        "vpngate_pool_ovpn_bytes": ovpn_bytes,
+        "upstream_fresh": upstream_fresh,
+        "upstream_successes_7d": upstream_successes_7d,
+        "proto": proto,
+        "remote_host": ip,
+        "remote_port": remote_port,
+        "exit_ip": "",
+        "fetched_at": time.time(),
+        "probe_status": "not_checked",
+        "probe_message": "",
+        "probed_at": 0,
+        "last_probe_at": 0,
+        "probe_successes": 0,
+        "probe_failures": 0,
+        "consecutive_failures": 0,
+        "purity_score": 0,
+        "purity_status": "unknown",
+        "purity_reasons": [],
+        "first_seen_at": time.time(),
+        "last_seen_at": time.time(),
+    }
+
+
+def download_vpngate_pool_config(node: dict[str, Any]) -> str:
+    commit = str(node.get("vpngate_pool_commit") or "").strip().lower()
+    cfg_path = str(node.get("vpngate_pool_config_path") or "").strip()
+    cfg_sha256 = str(node.get("vpngate_pool_config_sha256") or "").strip().lower()
+    cfg_bytes = parse_int(node.get("vpngate_pool_config_bytes"))
+    expected_ovpn_hash = str(node.get("config_hash") or "").strip().lower()
+    expected_ovpn_bytes = parse_int(node.get("vpngate_pool_ovpn_bytes"))
+    if not _POOL_CONFIG_PATH_RE.fullmatch(cfg_path):
+        raise RuntimeError(f"VPNGatePool node {node.get('id', '')} has invalid config path")
+    raw = fetch_vpngate_pool_verified_bytes(
+        commit=commit,
+        rel_path=cfg_path,
+        expected_bytes=cfg_bytes,
+        expected_sha256=cfg_sha256,
+        max_bytes=PUBLICVPNLIST_MAX_CONFIG_BYTES * 2,
+        timeout=30,
+    )
+    payload = json.loads(raw.decode("utf-8"))
+    if not isinstance(payload, dict) or payload.get("kind") != "vpngate-pool-config" or payload.get("schema_version") != 1:
+        raise RuntimeError("VPNGatePool config envelope schema mismatch")
+    encoded = str(payload.get("openvpn_config_base64") or "").strip()
+    if not encoded:
+        raise RuntimeError("VPNGatePool config envelope missing openvpn_config_base64")
+    profile_bytes = base64.b64decode(encoded.encode("ascii"), validate=False)
+    if expected_ovpn_bytes > 0 and len(profile_bytes) != expected_ovpn_bytes:
+        raise RuntimeError(
+            f"VPNGatePool profile size mismatch: expected {expected_ovpn_bytes}, got {len(profile_bytes)}"
+        )
+    return validate_openvpn_profile(profile_bytes, expected_ovpn_hash)
+
+
+def fetch_vpngate_pool_candidates(
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: dict[str, int] = {}
+    if not VPNGATE_POOL_ENABLED:
+        return [], rejected
+
+    commit, entries = fetch_vpngate_pool_dataset()
+    nodes: list[dict[str, Any]] = []
+    observed = seen_endpoints.copy()
+    observed_host_protos = {
+        (parts[0], parts[2])
+        for ep in observed
+        if len(parts := ep.split("|")) == 3 and parts[0] and parts[2]
+    }
+    for entry in entries:
+        if country_filter and not country_matches(
+            country_filter,
+            entry.get("country_name"),
+            entry.get("country_code"),
+        ):
+            continue
+        try:
+            node = vpngate_pool_entry_to_node(entry, commit)
+        except Exception as exc:
+            rejected["invalid_record"] = rejected.get("invalid_record", 0) + 1
+            print(f"[vpngate_pool] invalid record {entry.get('ip')}: {exc}", flush=True)
+            continue
+        endpoint_key = node_endpoint_key(node)
+        host_proto = (str(node.get("ip") or ""), str(node.get("proto") or ""))
+        if not endpoint_key or endpoint_key in observed or (
+            parse_int(node.get("remote_port")) == 0 and host_proto in observed_host_protos
+        ):
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+        if is_blacklisted(node, blacklist):
+            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+            continue
+        hard_reason = hard_candidate_reject_reason(node)
+        if hard_reason:
+            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+            continue
+        nodes.append(node)
+        observed.add(endpoint_key)
+        observed_host_protos.add(host_proto)
+
+    if 0 < VPNGATE_POOL_LIMIT < len(nodes):
+        nodes = balanced_slice(nodes, VPNGATE_POOL_LIMIT, Counter(), time.time())
+    seen_endpoints.update(node_endpoint_key(node) for node in nodes)
+    return nodes, rejected
+
+
+def fetch_autoovpn_dataset() -> list[dict[str, Any]]:
+    urls = [url for url in (AUTOOVPN_URL, AUTOOVPN_FALLBACK_URL) if url]
+    last_error: Exception | None = None
+    data: Any = None
+    for url in dict.fromkeys(urls):
+        try:
+            data = fetch_json_url(url, timeout=30, max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES)
+            break
+        except Exception as exc:
+            last_error = exc
+    if data is None:
+        raise RuntimeError(f"AutoOVPN fetch failed: {last_error}")
+
+    if isinstance(data, list) and data and isinstance(data[0], dict) and isinstance(data[0].get("servers"), list):
+        raw_servers = data[0]["servers"]
+    elif isinstance(data, dict) and isinstance(data.get("servers"), list):
+        raw_servers = data["servers"]
+    elif isinstance(data, list):
+        raw_servers = data
+    else:
+        raise RuntimeError("AutoOVPN dataset response had unexpected format")
+    return [entry for entry in raw_servers if isinstance(entry, dict)]
+
+
+def autoovpn_entry_to_node(entry: dict[str, Any], config_text: str) -> dict[str, Any]:
+    lowered = {str(k).lower(): v for k, v in entry.items()}
+    ip = str(lowered.get("ip") or "").strip()
+    country_short = str(lowered.get("countryshort") or lowered.get("country_short") or "").strip().upper()
+    country_long = str(lowered.get("countrylong") or lowered.get("country_long") or lowered.get("country") or "").strip()
+    remote_host, remote_port, proto = vpn_utils.parse_remote(config_text, ip)
+    node_id = safe_name("_".join(["AOV", country_short or "XX", ip or remote_host, str(remote_port), proto]))
+    config_path = CONFIG_DIR / f"{node_id}.ovpn"
+    country_zh = (
+        country_display_name(country_long)
+        or country_display_name(country_short)
+        or country_long
+        or country_short
+    )
+    return {
+        "id": node_id,
+        "source": "autoovpn",
+        "upstream_source": "AutoOVPN",
+        "country": country_zh,
+        "country_short": country_short,
+        "host_name": str(lowered.get("hostname") or ""),
+        "ip": ip or remote_host,
+        "score": parse_int(lowered.get("score")),
+        "ping": parse_int(lowered.get("ping")),
+        "speed": parse_int(lowered.get("speed")) // 8,
+        "sessions": parse_int(lowered.get("numvpnsessions") or lowered.get("sessions")),
+        "owner": "",
+        "asn": "",
+        "as_name": "",
+        "location": "",
+        "ip_type": "",
+        "quality": "",
+        "latency_ms": 0,
+        "config_file": str(config_path),
+        "config_text": config_text,
+        "config_hash": hashlib.sha256(config_text.encode("utf-8")).hexdigest(),
+        "upstream_fresh": True,
+        "upstream_successes_7d": 1,
+        "proto": proto,
+        "remote_host": remote_host,
+        "remote_port": remote_port,
+        "exit_ip": "",
+        "fetched_at": time.time(),
+        "probe_status": "not_checked",
+        "probe_message": "",
+        "probed_at": 0,
+        "last_probe_at": 0,
+        "probe_successes": 0,
+        "probe_failures": 0,
+        "consecutive_failures": 0,
+        "purity_score": 0,
+        "purity_status": "unknown",
+        "purity_reasons": [],
+        "first_seen_at": time.time(),
+        "last_seen_at": time.time(),
+    }
+
+
+def fetch_autoovpn_candidates(
+    blacklist: dict[str, dict[str, Any]],
+    seen_endpoints: set[str],
+    country_filter: str | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rejected: dict[str, int] = {}
+    if not AUTOOVPN_ENABLED:
+        return [], rejected
+
+    entries = fetch_autoovpn_dataset()
+    nodes: list[dict[str, Any]] = []
+    for entry in entries:
+        lowered = {str(k).lower(): v for k, v in entry.items()}
+        country_long = lowered.get("countrylong") or lowered.get("country_long") or lowered.get("country")
+        country_short = lowered.get("countryshort") or lowered.get("country_short")
+        if country_filter and not country_matches(country_filter, country_long, country_short):
+            continue
+        ip = str(lowered.get("ip") or "").strip()
+        encoded = str(lowered.get("openvpn_configdata_base64") or "").strip()
+        if not ip or not encoded:
+            continue
+        try:
+            config_text = validate_openvpn_profile(decode_config(encoded).encode("utf-8"))
+        except Exception as exc:
+            rejected["unsafe_config"] = rejected.get("unsafe_config", 0) + 1
+            print(f"[autoovpn] rejected unsafe profile {ip}: {exc}", flush=True)
+            continue
+        node = autoovpn_entry_to_node(entry, config_text)
+        endpoint_key = node_endpoint_key(node)
+        if not endpoint_key or endpoint_key in seen_endpoints:
+            rejected["duplicate"] = rejected.get("duplicate", 0) + 1
+            continue
+        if is_blacklisted(node, blacklist):
+            rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+            continue
+        hard_reason = hard_candidate_reject_reason(node)
+        if hard_reason:
+            rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+            continue
+        nodes.append(node)
+        seen_endpoints.add(endpoint_key)
+    return nodes, rejected
 
 def load_blacklist() -> dict[str, dict[str, Any]]:
     raw = read_json(BLACKLIST_FILE, {})
@@ -1129,21 +1654,25 @@ def ensure_node_config(node: dict[str, Any]) -> str:
         except OSError:
             pass
 
-    if str(node.get("source") or "").lower() != "publicvpnlist":
-        raise RuntimeError(f"Node {node.get('id', '')} has no OpenVPN configuration")
-
-    numeric_id = parse_int(node.get("publicvpnlist_numeric_id"))
-    if numeric_id <= 0:
-        raise RuntimeError(f"PublicVPNList node {node.get('id', '')} has no downloadable profile ID")
-
+    source_kind = str(node.get("source") or "").lower()
     expected_port = parse_int(node.get("remote_port"))
     expected_proto = vpn_utils.normalize_proto(node.get("proto") or "unknown")
-    config_text = download_publicvpnlist_config(
-        str(numeric_id),
-        expected_hash=str(node.get("config_hash") or ""),
-    )
-    if not config_text.strip():
-        raise RuntimeError(f"PublicVPNList node {numeric_id} returned an empty profile")
+    if source_kind == "publicvpnlist":
+        numeric_id = parse_int(node.get("publicvpnlist_numeric_id"))
+        if numeric_id <= 0:
+            raise RuntimeError(f"PublicVPNList node {node.get('id', '')} has no downloadable profile ID")
+        config_text = download_publicvpnlist_config(
+            str(numeric_id),
+            expected_hash=str(node.get("config_hash") or ""),
+        )
+        if not config_text.strip():
+            raise RuntimeError(f"PublicVPNList node {numeric_id} returned an empty profile")
+    elif source_kind == "vpngate_pool":
+        config_text = download_vpngate_pool_config(node)
+        if not config_text.strip():
+            raise RuntimeError(f"VPNGatePool node {node.get('id', '')} returned an empty profile")
+    else:
+        raise RuntimeError(f"Node {node.get('id', '')} has no OpenVPN configuration")
 
     remote_host, remote_port, proto = vpn_utils.parse_remote(
         config_text,
@@ -1156,11 +1685,11 @@ def ensure_node_config(node: dict[str, Any]) -> str:
 
     if expected_port and remote_port and expected_port != remote_port:
         raise RuntimeError(
-            f"PublicVPNList profile port mismatch: expected {expected_port}, got {remote_port}"
+            f"{source_kind} profile port mismatch: expected {expected_port}, got {remote_port}"
         )
     if expected_proto != "unknown" and proto != "unknown" and expected_proto != proto:
         raise RuntimeError(
-            f"PublicVPNList profile protocol mismatch: expected {expected_proto}, got {proto}"
+            f"{source_kind} profile protocol mismatch: expected {expected_proto}, got {proto}"
         )
 
     if not config_file:
@@ -1305,7 +1834,8 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
     has_cache = len(cached_nodes()) > 0
     max_attempts = 1 if has_cache else 2
     attempts_used = 0
-    
+    vpngate_last_error: Exception | None = None
+
     log_to_json("INFO", "Main", "Fetching public VPN node sources...")
     log_to_json("INFO", "Main", "Fetching PublicVPNList candidates...")
     try:
@@ -1320,65 +1850,133 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
         log_to_json("WARNING", "Main", f"PublicVPNList source failed: {exc}")
 
     log_to_json("INFO", "Main", "Fetching VPNGate candidates...")
+    vpngate_rows: list[dict[str, str]] = []
     for i in range(max_attempts):
         attempts_used = i + 1
         if i > 0:
             time.sleep(1.5)
         try:
             api_text = fetch_api_text()
-            rows = parse_vpngate_rows(api_text)
-            country_counts = Counter(
-                country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
-                for row in rows[:MAX_SCAN_ROWS]
-                if row.get("IP") and row.get("OpenVPN_ConfigData_Base64")
-            )
-            for row in rows[:MAX_SCAN_ROWS]:
-                if country_filter and not country_matches(country_filter, row.get("CountryLong"), row.get("CountryShort")):
-                    continue
-                ip = row.get("IP", "")
-                if not ip:
-                    continue
-                encoded = row.get("OpenVPN_ConfigData_Base64", "")
-                if not encoded:
-                    continue
-                try:
-                    config_text = validate_openvpn_profile(decode_config(encoded).encode("utf-8"))
-                except Exception as exc:
-                    rejected["unsafe_config"] = rejected.get("unsafe_config", 0) + 1
-                    print(f"[vpngate] rejected unsafe profile {ip}: {exc}", flush=True)
-                    continue
-                node = row_to_node(row, config_text)
-                endpoint_key = publicvpnlist_endpoint_key(node)
-                if not endpoint_key or endpoint_key in seen_endpoints:
-                    continue
-                if is_blacklisted(node, blacklist):
-                    rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
-                    continue
-                reject_reason = clean_candidate_reject_reason(node)
-                # An explicit country refresh is a request to discover that
-                # region. Advertised sessions, speed, and ping are stale
-                # signals for public directories, so defer those checks to
-                # the real tunnel/IP quality probe. The normal global sweep
-                # still uses them to keep its broad queue bounded.
-                country_key = country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
-                if country_filter or (reject_reason and country_counts[country_key] <= 1):
-                    reject_reason = ""
-                if reject_reason:
-                    rejected[reject_reason] = rejected.get(reject_reason, 0) + 1
-                    continue
-                candidates.append(node)
-                seen_endpoints.add(endpoint_key)
-            if candidates:
-                break
+            vpngate_rows.extend(parse_vpngate_rows(api_text))
+            vpngate_last_error = None
+            break
         except Exception as e:
+            vpngate_last_error = e
             print(f"[fetch_candidates] Fetch {i+1} failed: {e}", flush=True)
             log_to_json("WARNING", "Main", f"第 {i+1} 次拉取 API 节点失败: {e}")
-            if i == max_attempts - 1 and not candidates:
-                log_to_json("ERROR", "Main", f"获取官方 API 节点失败: {e}")
-                raise
-            if candidates:
-                break
-                
+
+    if VPNGATE_MIRRORS_ENABLED and VPNGATE_MIRROR_LIMIT > 0:
+        try:
+            mirror_urls = fetch_vpngate_mirror_urls()
+            if mirror_urls:
+                def fetch_mirror_rows(mirror_url: str) -> list[dict[str, str]]:
+                    return parse_vpngate_rows(
+                        fetch_text_url(mirror_url, timeout=12, accept="text/plain,*/*")
+                    )
+
+                with concurrent.futures.ThreadPoolExecutor(
+                    max_workers=min(4, len(mirror_urls))
+                ) as executor:
+                    futures = {
+                        executor.submit(fetch_mirror_rows, url): url
+                        for url in mirror_urls
+                    }
+                    for future in concurrent.futures.as_completed(futures):
+                        mirror_url = futures[future]
+                        try:
+                            vpngate_rows.extend(future.result())
+                        except Exception as exc:
+                            rejected["vpngate_mirror_error"] = rejected.get("vpngate_mirror_error", 0) + 1
+                            print(f"[vpngate] mirror failed {mirror_url}: {exc}", flush=True)
+        except Exception as exc:
+            rejected["vpngate_mirror_list_error"] = rejected.get("vpngate_mirror_list_error", 0) + 1
+            print(f"[vpngate] mirror discovery failed: {exc}", flush=True)
+
+    if vpngate_rows:
+        deduped_rows: list[dict[str, str]] = []
+        seen_raw_rows: set[tuple[str, str]] = set()
+        for row in vpngate_rows:
+            ip = row.get("IP", "")
+            encoded = row.get("OpenVPN_ConfigData_Base64", "")
+            if not ip or not encoded:
+                continue
+            raw_key = (ip, hashlib.sha256(encoded.encode("ascii", errors="ignore")).hexdigest())
+            if raw_key in seen_raw_rows:
+                continue
+            seen_raw_rows.add(raw_key)
+            deduped_rows.append(row)
+        scan_rows = deduped_rows[:MAX_SCAN_ROWS] if MAX_SCAN_ROWS > 0 else deduped_rows
+        country_counts = Counter(
+            country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
+            for row in scan_rows
+        )
+        vpngate_added = 0
+        for row in scan_rows:
+            if country_filter and not country_matches(country_filter, row.get("CountryLong"), row.get("CountryShort")):
+                continue
+            ip = row.get("IP", "")
+            encoded = row.get("OpenVPN_ConfigData_Base64", "")
+            try:
+                config_text = validate_openvpn_profile(decode_config(encoded).encode("utf-8"))
+            except Exception as exc:
+                rejected["unsafe_config"] = rejected.get("unsafe_config", 0) + 1
+                print(f"[vpngate] rejected unsafe profile {ip}: {exc}", flush=True)
+                continue
+            node = row_to_node(row, config_text)
+            endpoint_key = publicvpnlist_endpoint_key(node)
+            if not endpoint_key or endpoint_key in seen_endpoints:
+                continue
+            if is_blacklisted(node, blacklist):
+                rejected["blacklisted"] = rejected.get("blacklisted", 0) + 1
+                continue
+            hard_reason = hard_candidate_reject_reason(node)
+            if hard_reason:
+                rejected[hard_reason] = rejected.get(hard_reason, 0) + 1
+                continue
+            reject_reason = clean_candidate_reject_reason(node)
+            # An explicit country refresh or a rare region should not be dropped
+            # solely due to stale advertised sessions/speed/ping; defer to real probing.
+            country_key = country_display_name(row.get("CountryLong")) or row.get("CountryShort") or ""
+            if country_filter or (reject_reason and country_counts[country_key] <= 5):
+                reject_reason = ""
+            if reject_reason:
+                rejected[reject_reason] = rejected.get(reject_reason, 0) + 1
+                continue
+            candidates.append(node)
+            seen_endpoints.add(endpoint_key)
+            vpngate_added += 1
+        log_to_json("INFO", "Main", f"VPNGate (primary + mirrors) returned {vpngate_added} candidates.")
+
+    if AUTOOVPN_ENABLED:
+        log_to_json("INFO", "Main", "Fetching AutoOVPN candidates...")
+        try:
+            auto_nodes, auto_rejected = fetch_autoovpn_candidates(blacklist, seen_endpoints, country_filter)
+            candidates.extend(auto_nodes)
+            for key, value in auto_rejected.items():
+                rejected[f"autoovpn_{key}"] = rejected.get(f"autoovpn_{key}", 0) + value
+            log_to_json("INFO", "Main", f"AutoOVPN returned {len(auto_nodes)} candidates.")
+        except Exception as exc:
+            rejected["autoovpn_error"] = rejected.get("autoovpn_error", 0) + 1
+            print(f"[autoovpn] source failed: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"AutoOVPN source failed: {exc}")
+
+    if VPNGATE_POOL_ENABLED:
+        log_to_json("INFO", "Main", "Fetching VPNGatePool rolling catalog...")
+        try:
+            pool_nodes, pool_rejected = fetch_vpngate_pool_candidates(blacklist, seen_endpoints, country_filter)
+            candidates.extend(pool_nodes)
+            for key, value in pool_rejected.items():
+                rejected[f"vpngate_pool_{key}"] = rejected.get(f"vpngate_pool_{key}", 0) + value
+            log_to_json("INFO", "Main", f"VPNGatePool returned {len(pool_nodes)} candidates.")
+        except Exception as exc:
+            rejected["vpngate_pool_error"] = rejected.get("vpngate_pool_error", 0) + 1
+            print(f"[vpngate_pool] source failed: {exc}", flush=True)
+            log_to_json("WARNING", "Main", f"VPNGatePool source failed: {exc}")
+
+    if not candidates and vpngate_last_error is not None:
+        log_to_json("ERROR", "Main", f"获取官方 API 节点失败: {vpngate_last_error}")
+        raise vpngate_last_error
+
     candidates.sort(key=clean_node_sort_key)
     reject_summary = ", ".join(f"{k}={v}" for k, v in sorted(rejected.items())) or "none"
     set_state(
@@ -1769,23 +2367,35 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
     updates = {}
     measurements = {}
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(len(to_test), max(1, MAX_TEST_WORKERS))) as executor:
-        futures = {
-            executor.submit(probe_tunnel, dict(n)): n
-            for n in to_test if n["id"] != active_openvpn_node_id
-        }
+        futures = {}
+        for n in to_test:
+            if n["id"] != active_openvpn_node_id:
+                probe_copy = dict(n)
+                futures[executor.submit(probe_tunnel, probe_copy)] = (n, probe_copy)
         for future in concurrent.futures.as_completed(futures):
-            node = futures[future]
+            node, probe_copy = futures[future]
+            resolved_meta: dict[str, Any] = {}
+            if not parse_int(node.get("remote_port")) and parse_int(probe_copy.get("remote_port")) > 0:
+                resolved_meta["remote_port"] = parse_int(probe_copy["remote_port"])
+            if (not node.get("proto") or node.get("proto") == "unknown") and probe_copy.get("proto") not in ("", "unknown", None):
+                resolved_meta["proto"] = probe_copy["proto"]
+            if probe_copy.get("remote_host") and not node.get("remote_host"):
+                resolved_meta["remote_host"] = probe_copy["remote_host"]
             try:
                 ip, latency = future.result()
-                measurements[node["id"]] = ({"ip": ip}, latency)
+                measurements[node["id"]] = ({"ip": ip}, latency, resolved_meta)
             except Exception as exc:
-                updates[node["id"]] = finalize_probe_result(node, False, str(exc), 0)
+                res = finalize_probe_result(node, False, str(exc), 0)
+                res.update(resolved_meta)
+                updates[node["id"]] = res
 
     # A single batch per wave avoids hitting the IP provider's request limit.
     if measurements:
-        vpn_utils.enrich_ip_info([info for info, _ in measurements.values()])
-        for nid, (info, latency) in measurements.items():
-            updates[nid] = finalize_probe_result(by_id[nid], True, "已验证隧道出口", latency, info)
+        vpn_utils.enrich_ip_info([info for info, _, _ in measurements.values()])
+        for nid, (info, latency, resolved_meta) in measurements.items():
+            res = finalize_probe_result(by_id[nid], True, "已验证隧道出口", latency, info)
+            res.update(resolved_meta)
+            updates[nid] = res
 
     with lock:
         current = cached_nodes()
@@ -1857,7 +2467,12 @@ def auto_switch_node(attempt: int = 0) -> None:
             collector_wakeup.set()
 
 
-def record_connection_result(node_id: str, message: str, info: dict[str, Any] | None = None) -> None:
+def record_connection_result(
+    node_id: str,
+    message: str,
+    info: dict[str, Any] | None = None,
+    resolved_meta: dict[str, Any] | None = None,
+) -> None:
     # A connection can take tens of seconds. Merge into the latest catalog so
     # it cannot overwrite probe results or a concurrent country refresh.
     with lock:
@@ -1867,6 +2482,8 @@ def record_connection_result(node_id: str, message: str, info: dict[str, Any] | 
             if node["id"] == node_id:
                 latency = parse_int((info or {}).get("latency_ms"))
                 node.update(finalize_probe_result(node, info is not None, message, latency, info))
+                if resolved_meta:
+                    node.update(resolved_meta)
         write_json(NODES_FILE, sort_all_nodes(nodes))
 
 def connect_node(node_id: str) -> str:
@@ -1892,6 +2509,11 @@ def connect_node(node_id: str) -> str:
         except Exception as exc:
             record_connection_result(node_id, str(exc))
             raise
+        resolved_meta: dict[str, Any] = {}
+        if not parse_int(stored_node.get("remote_port")) and parse_int(node.get("remote_port")) > 0:
+            resolved_meta["remote_port"] = parse_int(node["remote_port"])
+        if (not stored_node.get("proto") or stored_node.get("proto") == "unknown") and node.get("proto") not in ("", "unknown", None):
+            resolved_meta["proto"] = node["proto"]
 
         set_state(active_node_latency="清理连接", last_check_message="正在关闭与清理旧的 VPN 连接及网卡...")
         stop_active_openvpn()
@@ -1936,7 +2558,7 @@ def connect_node(node_id: str) -> str:
         set_state(last_check_message="Testing proxy egress IP and policy...")
         proxy_res = check_proxy_health()
         if proxy_res["ok"]:
-            record_connection_result(node_id, "已验证代理出口", proxy_res)
+            record_connection_result(node_id, "已验证代理出口", proxy_res, resolved_meta=resolved_meta)
             set_state(
                 proxy_ok=True,
                 proxy_ip=proxy_res["ip"],
@@ -2085,6 +2707,10 @@ def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | Non
                 merged[key] = previous.get(key)
         if not merged.get("config_text") and previous.get("config_text"):
             merged["config_text"] = previous["config_text"]
+        if not parse_int(merged.get("remote_port")) and parse_int(previous.get("remote_port")) > 0:
+            merged["remote_port"] = parse_int(previous["remote_port"])
+            if previous.get("proto"):
+                merged["proto"] = previous["proto"]
     merged["first_seen_at"] = previous.get("first_seen_at") or now
     merged["last_seen_at"] = now
     return merged
@@ -2093,7 +2719,13 @@ def merge_catalog(candidates: list[dict[str, Any]], current: list[dict[str, Any]
                   country_filter: str | None = None) -> list[dict[str, Any]]:
     now = time.time()
     blacklist = load_blacklist()
-    history = {node_endpoint_key(n): n for n in current}
+    history_by_endpoint = {node_endpoint_key(n): n for n in current}
+    history_by_id = {n["id"]: n for n in current if n.get("id")}
+    history_by_hash = {
+        (str(n.get("ip") or ""), str(n.get("config_hash") or "").strip().lower()): n
+        for n in current
+        if n.get("ip") and n.get("config_hash")
+    }
     merged = []
     seen_ids = set()
     seen_endpoints = set()
@@ -2113,7 +2745,14 @@ def merge_catalog(candidates: list[dict[str, Any]], current: list[dict[str, Any]
         if node["active"]:
             add(node)
     for candidate in candidates:
-        add(merge_node_history(candidate, history.get(node_endpoint_key(candidate))))
+        previous = (
+            history_by_endpoint.get(node_endpoint_key(candidate))
+            or history_by_id.get(candidate.get("id", ""))
+            or history_by_hash.get(
+                (str(candidate.get("ip") or ""), str(candidate.get("config_hash") or "").strip().lower())
+            )
+        )
+        add(merge_node_history(candidate, previous))
     for node in current:
         # A partial fetch says nothing about other countries. Also give verified
         # servers a grace period when they briefly disappear from a source.
@@ -3306,6 +3945,8 @@ const translateIpType = t => {
 const translateSource = s => {
   const normalized = String(s || "").toLowerCase();
   if (normalized === "publicvpnlist") return "PublicVPNList";
+  if (normalized === "vpngate_pool") return "VPNGatePool";
+  if (normalized === "autoovpn") return "AutoOVPN";
   if (normalized === "vpngate") return "VPNGate";
   return s || "VPNGate";
 };
@@ -4365,6 +5006,17 @@ def main() -> None:
             "publicvpnlist_filter_candidates": PUBLICVPNLIST_FILTER_CANDIDATES,
             "publicvpnlist_max_config_bytes": PUBLICVPNLIST_MAX_CONFIG_BYTES,
             "publicvpnlist_max_country_pages": PUBLICVPNLIST_MAX_COUNTRY_PAGES,
+            "vpngate_mirrors_enabled": VPNGATE_MIRRORS_ENABLED,
+            "vpngate_mirrors_url": VPNGATE_MIRRORS_URL,
+            "vpngate_mirror_limit": VPNGATE_MIRROR_LIMIT,
+            "vpngate_pool_enabled": VPNGATE_POOL_ENABLED,
+            "vpngate_pool_index_url": VPNGATE_POOL_INDEX_URL,
+            "vpngate_pool_cdn_base": VPNGATE_POOL_CDN_BASE,
+            "vpngate_pool_raw_base": VPNGATE_POOL_RAW_BASE,
+            "vpngate_pool_limit": VPNGATE_POOL_LIMIT,
+            "autoovpn_enabled": AUTOOVPN_ENABLED,
+            "autoovpn_url": AUTOOVPN_URL,
+            "autoovpn_fallback_url": AUTOOVPN_FALLBACK_URL,
             "ip_info_fallback_url": vpn_utils.IP_INFO_FALLBACK_URL,
             "ip_info_fallback_workers": vpn_utils.IP_INFO_FALLBACK_WORKERS,
             "max_node_list": MAX_NODE_LIST,

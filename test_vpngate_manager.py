@@ -114,18 +114,24 @@ class NodeLifecycleTests(unittest.TestCase):
             "NumVpnSessions": "100", "OpenVPN_ConfigData_Base64": base64.b64encode(config.encode()).decode(),
         }
         second = dict(row, IP="140.111.148.18", HostName="rare2.example")
+        denied = dict(row, IP="219.100.37.99", HostName="denied.example")
         stream = io.StringIO()
         writer = csv.DictWriter(stream, fieldnames=fields)
         writer.writeheader()
         writer.writerow(row)
         writer.writerow(second)
+        writer.writerow(denied)
         with patch.object(manager, "fetch_publicvpnlist_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_vpngate_mirror_urls", return_value=[]), \
+             patch.object(manager, "fetch_autoovpn_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_vpngate_pool_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=stream.getvalue()), \
              patch.object(manager, "cached_nodes", return_value=[]), \
              patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
             candidates = manager.fetch_candidates("台湾")
         self.assertEqual(len(candidates), 2)
         self.assertEqual({candidate["country"] for candidate in candidates}, {"台湾"})
+        self.assertNotIn("219.100.37.99", {candidate["ip"] for candidate in candidates})
 
     def test_probe_selection_rotates_upstream_sources(self) -> None:
         nodes = []
@@ -415,6 +421,318 @@ class PoolTests(unittest.TestCase):
             self.assertIn("if!tun8", cmd)
             self.assertIn("--noproxy", cmd)
             self.assertTrue(cmd[-1].startswith("https://"))
+
+
+class MultiSourceTests(unittest.TestCase):
+    def setUp(self):
+        temp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(temp_dir.cleanup)
+        root = Path(temp_dir.name)
+        patched = patch.multiple(
+            manager,
+            DATA_DIR=root,
+            CONFIG_DIR=root / "configs",
+            NODES_FILE=root / "nodes.json",
+            STATE_FILE=root / "state.json",
+            BLACKLIST_FILE=root / "blacklist.json",
+            AUTH_FILE=root / "auth",
+            active_openvpn_node_id="",
+            MAX_NODE_LIST=0,
+        )
+        patched.start()
+        self.addCleanup(patched.stop)
+
+    @staticmethod
+    def _pool_fixture(ip="198.51.100.40", country_code="PA", country_name="Panama",
+                      port=0, proto="udp", vpn_status="verified", present=True,
+                      ovpn_text="client\nproto udp\nremote 198.51.100.40 1194\n"):
+        import base64
+        commit = "a" * 40
+        ovpn_bytes = ovpn_text.encode("utf-8")
+        ovpn_sha = hashlib.sha256(ovpn_bytes).hexdigest()
+        envelope_bytes = json.dumps({
+            "kind": "vpngate-pool-config",
+            "schema_version": 1,
+            "openvpn_config_base64": base64.b64encode(ovpn_bytes).decode("ascii"),
+            "openvpn_config_bytes": len(ovpn_bytes),
+            "openvpn_config_sha256": ovpn_sha,
+        }).encode("utf-8")
+        envelope_sha = hashlib.sha256(envelope_bytes).hexdigest()
+        cfg_path = f"pool/configs/{ovpn_sha}.json"
+        entry = {
+            "id": f"v1:{ovpn_sha}",
+            "hostname": "vpn-pa-1",
+            "ip": ip,
+            "country_code": country_code,
+            "country_name": country_name,
+            "score": 500000,
+            "ping_ms": 42,
+            "speed_bps": 16000000,
+            "num_vpn_sessions": 5,
+            "present_in_latest_source": present,
+            "probe_reason": proto,
+            "probe_targets": [{"ip": ip, "port": port}] if port else [],
+            "tcp_probe": {"status": "reachable" if port else "not_applicable"},
+            "vpn_probe": {"status": vpn_status, "protocol": proto},
+            "openvpn_config_bytes": len(ovpn_bytes),
+            "openvpn_config_sha256": ovpn_sha,
+            "config": {"path": cfg_path, "bytes": len(envelope_bytes), "sha256": envelope_sha},
+        }
+        return commit, entry, envelope_bytes, ovpn_text
+
+    def test_vpngate_mirror_parser_filters_private_and_self_hosts(self):
+        html = """
+        <a href="http://127.0.0.1:8080/en/">loopback</a>
+        <a href="http://10.0.0.5:9000/en/">private</a>
+        <a href="http://169.254.169.254/en/">metadata</a>
+        <a href="https://www.vpngate.net/en/">self</a>
+        <a href="ftp://150.40.105.12:29202/en/">ftp</a>
+        <a href="http://150.40.105.12:29202/en/">ok1</a>
+        <a href="http://150.40.105.12:29202/en/">dup</a>
+        <a href="http://222.118.238.58:29536/en/">ok2</a>
+        <a href="https://mirror.example.org/en/">ok3</a>
+        """
+        urls = manager.parse_vpngate_mirror_urls(html, limit=2)
+        self.assertEqual(urls, [
+            "http://150.40.105.12:29202/api/iphone/",
+            "http://222.118.238.58:29536/api/iphone/",
+        ])
+
+    def test_vpngate_fetch_aggregates_primary_and_mirrors_and_deduplicates(self):
+        import base64
+        import csv
+
+        fields = [
+            "HostName", "IP", "Score", "Ping", "Speed", "CountryLong", "CountryShort",
+            "NumVpnSessions", "Uptime", "TotalUsers", "TotalTraffic", "LogType", "Operator",
+            "Message", "OpenVPN_ConfigData_Base64",
+        ]
+
+        def make_csv(rows):
+            stream = io.StringIO()
+            writer = csv.DictWriter(stream, fieldnames=fields)
+            writer.writeheader()
+            for r in rows:
+                writer.writerow(r)
+            return stream.getvalue()
+
+        cfg1 = base64.b64encode(b"client\nremote 198.51.100.1 443 tcp\n").decode()
+        cfg2 = base64.b64encode(b"client\nremote 198.51.100.2 443 tcp\n").decode()
+        row1 = {
+            "HostName": "jp1", "IP": "198.51.100.1", "Score": "100", "Ping": "10",
+            "Speed": "5000000", "CountryLong": "Japan", "CountryShort": "JP",
+            "NumVpnSessions": "2", "OpenVPN_ConfigData_Base64": cfg1,
+        }
+        row2 = {
+            "HostName": "de1", "IP": "198.51.100.2", "Score": "100", "Ping": "10",
+            "Speed": "5000000", "CountryLong": "Germany", "CountryShort": "DE",
+            "NumVpnSessions": "80", "OpenVPN_ConfigData_Base64": cfg2,
+        }
+        primary_csv = make_csv([row1])
+        mirror_csv = make_csv([row1, row2])
+        with patch.object(manager, "fetch_publicvpnlist_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_autoovpn_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_vpngate_pool_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_api_text", return_value=primary_csv), \
+             patch.object(manager, "fetch_vpngate_mirror_urls", return_value=["http://150.40.105.12:29202/api/iphone/"]), \
+             patch.object(manager, "fetch_text_url", return_value=mirror_csv), \
+             patch.object(manager, "cached_nodes", return_value=[]), \
+             patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
+            candidates = manager.fetch_candidates()
+        self.assertEqual({n["ip"] for n in candidates}, {"198.51.100.1", "198.51.100.2"})
+        self.assertEqual({n["country"] for n in candidates}, {"日本", "德国"})
+
+    def test_vpngate_pool_verifies_hashes_falls_back_to_raw_and_downloads_lazily(self):
+        commit, entry, envelope_bytes, ovpn_text = self._pool_fixture()
+        servers_bytes = json.dumps({"servers": [entry]}).encode("utf-8")
+        servers_sha = hashlib.sha256(servers_bytes).hexdigest()
+        index_obj = {
+            "kind": "vpngate-pool",
+            "schema_version": 1,
+            "data_commit": commit,
+            "files": {"pool/servers.json": {"bytes": len(servers_bytes), "sha256": servers_sha}},
+        }
+        called_urls = []
+
+        def fake_fetch_bytes(url, timeout=45, headers=None, max_bytes=0):
+            called_urls.append(url)
+            if url == manager.VPNGATE_POOL_INDEX_URL:
+                return json.dumps(index_obj).encode("utf-8")
+            if "cdn.jsdelivr.net" in url and "servers.json" in url:
+                return b"corrupted-cdn-bytes"
+            if "raw.githubusercontent.com" in url and "servers.json" in url:
+                return servers_bytes
+            if entry["config"]["path"] in url:
+                return envelope_bytes
+            raise AssertionError(f"Unexpected URL: {url}")
+
+        seen = set()
+        with patch.object(manager, "fetch_bytes_url", side_effect=fake_fetch_bytes):
+            nodes, _ = manager.fetch_vpngate_pool_candidates({}, seen)
+            self.assertEqual(len(nodes), 1)
+            node = nodes[0]
+            self.assertEqual(node["country"], "巴拿马")
+            self.assertEqual(node["source"], "vpngate_pool")
+            self.assertEqual(node["remote_port"], 0)
+            self.assertTrue(node["upstream_fresh"])
+            self.assertEqual(node["upstream_successes_7d"], 3)
+            # Config must NOT be downloaded during catalog fetch.
+            self.assertFalse(any("pool/configs/" in u for u in called_urls))
+
+            # Lazy download on demand verifies envelope + decoded .ovpn hashes and resolves port.
+            loaded = manager.ensure_node_config(node)
+            self.assertEqual(loaded, ovpn_text)
+            self.assertEqual(node["remote_port"], 1194)
+            self.assertEqual(node["proto"], "udp")
+            self.assertTrue(Path(node["config_file"]).exists())
+
+    def test_vpngate_pool_rejects_bad_config_path_and_blocked_directives(self):
+        commit, entry, _, _ = self._pool_fixture(ovpn_text="client\nremote 198.51.100.40 1194 udp\n--up /bin/sh\n")
+        bad_entry = json.loads(json.dumps(entry))
+        bad_entry["config"]["path"] = "pool/configs/../../etc/passwd"
+        with self.assertRaises(ValueError):
+            manager.vpngate_pool_entry_to_node(bad_entry, commit)
+
+        _, unsafe_entry, unsafe_envelope, _ = self._pool_fixture(
+            ovpn_text="client\nremote 198.51.100.40 1194 udp\n--up /bin/sh\n"
+        )
+        node = manager.vpngate_pool_entry_to_node(unsafe_entry, commit)
+        with patch.object(manager, "fetch_bytes_url", return_value=unsafe_envelope):
+            with self.assertRaisesRegex(RuntimeError, "blocked directive"):
+                manager.ensure_node_config(node)
+
+    def test_vpngate_pool_preserves_resolved_port_and_history_across_refresh(self):
+        commit, entry, envelope_bytes, _ = self._pool_fixture()
+        node = manager.vpngate_pool_entry_to_node(entry, commit)
+        manager.write_json(manager.NODES_FILE, [node])
+
+        def fake_probe(probe_node):
+            with patch.object(manager, "fetch_bytes_url", return_value=envelope_bytes):
+                manager.ensure_node_config(probe_node)
+            return "203.0.113.88", 35
+
+        def fake_enrich(items):
+            for it in items:
+                it.update(ip_type="residential", quality="normal", owner="Panama Telecom", exit_country="巴拿马")
+
+        with patch.object(manager, "probe_tunnel", side_effect=fake_probe), \
+             patch.object(manager.vpn_utils, "enrich_ip_info", side_effect=fake_enrich):
+            tested = manager.test_multiple_nodes([node["id"]])
+        self.assertEqual(len(tested), 1)
+        self.assertEqual(tested[0]["remote_port"], 1194)
+        self.assertTrue(manager.node_ready(tested[0]))
+
+        # On next catalog refresh, pool/servers.json again reports port=0 for UDP.
+        fresh_candidate = manager.vpngate_pool_entry_to_node(entry, commit)
+        self.assertEqual(fresh_candidate["remote_port"], 0)
+        merged = manager.merge_catalog([fresh_candidate], manager.cached_nodes())
+        self.assertEqual(len(merged), 1)
+        self.assertEqual(merged[0]["remote_port"], 1194)
+        self.assertTrue(manager.node_ready(merged[0]))
+
+    def test_vpngate_pool_orders_verified_before_unknown_before_failed(self):
+        commit, e_ver, _, _ = self._pool_fixture(ip="198.51.100.10", country_code="MA", country_name="Morocco", vpn_status="verified", present=False)
+        _, e_unk, _, _ = self._pool_fixture(ip="198.51.100.11", country_code="MA", country_name="Morocco", vpn_status="unknown", present=False)
+        _, e_fail, _, _ = self._pool_fixture(ip="198.51.100.12", country_code="MA", country_name="Morocco", vpn_status="failed", present=False)
+        nodes = [
+            manager.vpngate_pool_entry_to_node(e_fail, commit),
+            manager.vpngate_pool_entry_to_node(e_unk, commit),
+            manager.vpngate_pool_entry_to_node(e_ver, commit),
+        ]
+        selected = manager.select_nodes_for_probe(nodes, 3)
+        self.assertEqual([n["ip"] for n in selected], ["198.51.100.10", "198.51.100.11", "198.51.100.12"])
+        self.assertEqual({n["country"] for n in selected}, {"摩洛哥"})
+
+    def test_vpngate_pool_deduplicates_port_zero_udp_against_existing_endpoint(self):
+        commit, entry, _, _ = self._pool_fixture(ip="198.51.100.40", port=0, proto="udp")
+        seen = {"198.51.100.40|1194|udp"}
+        with patch.object(manager, "fetch_vpngate_pool_dataset", return_value=(commit, [entry])):
+            nodes, rejected = manager.fetch_vpngate_pool_candidates({}, seen)
+        self.assertEqual(nodes, [])
+        self.assertEqual(rejected.get("duplicate"), 1)
+
+    def test_autoovpn_parses_feed_falls_back_and_filters_unsafe_and_denied(self):
+        import base64
+        good_cfg = base64.b64encode(b"client\nremote 198.51.100.55 443 tcp\n").decode()
+        bad_cfg = base64.b64encode(b"client\nremote 198.51.100.56 443 tcp\nup /bin/sh\n").decode()
+        denied_cfg = base64.b64encode(b"client\nremote 219.100.37.88 443 tcp\n").decode()
+        payload = [
+            {
+                "servers": [
+                    {
+                        "hostname": "mx-1", "ip": "198.51.100.55", "score": "1000", "ping": "20",
+                        "speed": "8000000", "countrylong": "Mexico", "countryshort": "MX",
+                        "numvpnsessions": "4", "openvpn_configdata_base64": good_cfg,
+                    },
+                    {
+                        "hostname": "unsafe", "ip": "198.51.100.56", "score": "1000", "ping": "20",
+                        "speed": "8000000", "countrylong": "Mexico", "countryshort": "MX",
+                        "numvpnsessions": "4", "openvpn_configdata_base64": bad_cfg,
+                    },
+                    {
+                        "hostname": "denied", "ip": "219.100.37.88", "score": "1000", "ping": "20",
+                        "speed": "8000000", "countrylong": "Japan", "countryshort": "JP",
+                        "numvpnsessions": "4", "openvpn_configdata_base64": denied_cfg,
+                    },
+                ]
+            },
+            1797669334416,
+        ]
+        seen = set()
+
+        def fake_fetch_json(url, timeout=30, max_bytes=0):
+            if url == manager.AUTOOVPN_URL:
+                raise RuntimeError("primary raw unavailable")
+            return payload
+
+        with patch.object(manager, "fetch_json_url", side_effect=fake_fetch_json):
+            nodes, rejected = manager.fetch_autoovpn_candidates({}, seen)
+        self.assertEqual(len(nodes), 1)
+        self.assertEqual(nodes[0]["country"], "墨西哥")
+        self.assertEqual(nodes[0]["source"], "autoovpn")
+        self.assertEqual(nodes[0]["upstream_source"], "AutoOVPN")
+        self.assertEqual(rejected.get("unsafe_config"), 1)
+        self.assertEqual(rejected.get("popular_prefix"), 1)
+
+    def test_new_country_aliases_normalize_consistently(self):
+        cases = {
+            "PA": "巴拿马",
+            "Panama": "巴拿马",
+            "Iran (Islamic Republic of)": "伊朗",
+            "Lao People's Democratic Republic": "老挝",
+            "MA": "摩洛哥",
+            "CY": "塞浦路斯",
+            "Venezuela (Bolivarian Republic of)": "委内瑞拉",
+        }
+        for raw, expected in cases.items():
+            self.assertEqual(manager.country_display_name(raw), expected)
+
+    def test_dockerfile_and_compose_defaults_match_python(self):
+        root = Path(__file__).resolve().parent
+        dockerfile = (root / "Dockerfile").read_text(encoding="utf-8")
+        compose = (root / "docker-compose.yml").read_text(encoding="utf-8")
+        expected_pairs = {
+            "VPNGATE_MIRRORS_ENABLED": "1",
+            "VPNGATE_MIRRORS_URL": manager.VPNGATE_MIRRORS_URL,
+            "VPNGATE_MIRROR_LIMIT": str(manager.VPNGATE_MIRROR_LIMIT),
+            "VPNGATE_POOL_ENABLED": "1",
+            "VPNGATE_POOL_INDEX_URL": manager.VPNGATE_POOL_INDEX_URL,
+            "VPNGATE_POOL_CDN_BASE": manager.VPNGATE_POOL_CDN_BASE,
+            "VPNGATE_POOL_RAW_BASE": manager.VPNGATE_POOL_RAW_BASE,
+            "VPNGATE_POOL_LIMIT": str(manager.VPNGATE_POOL_LIMIT),
+            "VPNGATE_POOL_MAX_CATALOG_BYTES": str(manager.VPNGATE_POOL_MAX_CATALOG_BYTES),
+            "AUTOOVPN_ENABLED": "1",
+            "AUTOOVPN_URL": manager.AUTOOVPN_URL,
+            "AUTOOVPN_FALLBACK_URL": manager.AUTOOVPN_FALLBACK_URL,
+        }
+        for key, value in expected_pairs.items():
+            self.assertIn(f"{key}={value}", dockerfile)
+            self.assertTrue(
+                f'{key}: "{value}"' in compose or f"{key}: {value}" in compose,
+                f"Missing or mismatched {key} in docker-compose.yml",
+            )
+        self.assertIn("VPNGatePool", dockerfile)
+        self.assertIn("VPNGatePool", compose)
 
 
 if __name__ == "__main__":
