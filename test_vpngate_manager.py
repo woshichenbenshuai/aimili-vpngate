@@ -1019,6 +1019,94 @@ class MultiSourceTests(unittest.TestCase):
         self.assertEqual(manager.active_node_transport, "")
         self.assertFalse(manager.active_node_running())
 
+    def test_async_maintenance_endpoints_separate_refresh_from_probe_and_prevent_overlap(self):
+        import json
+        import threading
+        import urllib.request
+
+        # Seed catalog so /api/check uses refresh=False instead of empty-catalog auto-refresh.
+        seed_node = manager.proxy_entry_to_node(
+            source="monosans", upstream_source="Monosans", scheme="socks5",
+            host="41.90.1.92", port=1080, country_code="KE",
+        )
+        manager.write_json(manager.NODES_FILE, [seed_node])
+
+        calls = []
+        gate = threading.Event()
+        entered = threading.Event()
+
+        def fake_maintain(force=False, country_filter=None, refresh=True):
+            calls.append({"force": force, "country_filter": country_filter, "refresh": refresh})
+            entered.set()
+            gate.wait(timeout=3)
+            return "done"
+
+        server = manager.ThreadingHTTPServer(("127.0.0.1", 0), manager.Handler)
+        port = server.server_address[1]
+        t = threading.Thread(target=server.serve_forever, daemon=True)
+        t.start()
+        try:
+            with patch.object(manager, "_maintain_valid_nodes", side_effect=fake_maintain), \
+                 patch.object(manager, "load_ui_config", return_value={"username": "", "password": "", "port": port}):
+                # 1. GET / serves refactored console without external Google Fonts
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                self.assertEqual(resp.status, 200)
+                self.assertIn("拉取新目录", html)
+                self.assertIn("继续检测补齐", html)
+                self.assertIn('id="transport_filter"', html)
+                self.assertIn('id="source_chips"', html)
+                self.assertNotIn("fonts.googleapis.com", html)
+                self.assertNotIn("fonts.googleapis.com", manager.LOGIN_HTML)
+
+                # 2. POST /api/refresh_nodes runs async with refresh=True
+                req1 = urllib.request.Request(f"http://127.0.0.1:{port}/api/refresh_nodes", data=b"{}", method="POST")
+                with urllib.request.urlopen(req1, timeout=5) as resp1:
+                    body1 = json.loads(resp1.read().decode("utf-8"))
+                self.assertTrue(body1["ok"])
+                self.assertTrue(body1["started"])
+                self.assertTrue(entered.wait(timeout=2))
+                self.assertTrue(manager.get_state()["is_maintaining"])
+
+                # 3. Overlapping POST /api/check returns immediately with started=False
+                req_dup = urllib.request.Request(f"http://127.0.0.1:{port}/api/check", data=b"{}", method="POST")
+                with urllib.request.urlopen(req_dup, timeout=5) as resp_dup:
+                    body_dup = json.loads(resp_dup.read().decode("utf-8"))
+                self.assertTrue(body_dup["ok"])
+                self.assertFalse(body_dup["started"])
+                self.assertEqual(len(calls), 1)
+
+                # Release first worker and wait for lock to clear
+                gate.set()
+                for _ in range(50):
+                    if not manager.maintenance_lock.locked():
+                        break
+                    manager.time.sleep(0.02)
+                self.assertFalse(manager.get_state()["is_maintaining"])
+
+                # 4. POST /api/check runs async with refresh=False (skips catalog re-fetch)
+                entered.clear()
+                gate.set()
+                req2 = urllib.request.Request(f"http://127.0.0.1:{port}/api/check", data=b"{}", method="POST")
+                with urllib.request.urlopen(req2, timeout=5) as resp2:
+                    body2 = json.loads(resp2.read().decode("utf-8"))
+                self.assertTrue(body2["ok"])
+                self.assertTrue(body2["started"])
+                self.assertTrue(entered.wait(timeout=2))
+                for _ in range(50):
+                    if not manager.maintenance_lock.locked():
+                        break
+                    manager.time.sleep(0.02)
+
+                self.assertEqual(calls, [
+                    {"force": False, "country_filter": None, "refresh": True},
+                    {"force": False, "country_filter": None, "refresh": False},
+                ])
+        finally:
+            gate.set()
+            server.shutdown()
+            server.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()
