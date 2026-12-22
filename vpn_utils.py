@@ -581,6 +581,42 @@ def fetch_ipwhois_info(ip: str) -> dict[str, Any] | None:
         print(f"[enrich_ip_info] fallback lookup failed for {ip}: {exc}", flush=True)
         return None
 
+def get_cached_ippure(ip: str, ttl_seconds: int = 7 * 24 * 3600) -> dict[str, Any] | None:
+    if not ip:
+        return None
+    now = time.time()
+    with ip_cache_lock:
+        cache = load_ip_cache()
+        entry = cache.get(ip)
+        if not isinstance(entry, dict):
+            return None
+        cached_at = float(entry.get("ippure_cached_at") or 0)
+        if "ippure_fraud_score" in entry and now - cached_at < ttl_seconds:
+            return {
+                "ippure_fraud_score": entry.get("ippure_fraud_score"),
+                "ippure_is_residential": entry.get("ippure_is_residential"),
+                "ippure_is_broadcast": entry.get("ippure_is_broadcast"),
+            }
+    return None
+
+
+def save_cached_ippure(ip: str, ippure: dict[str, Any]) -> None:
+    if not ip or not isinstance(ippure, dict):
+        return
+    now = time.time()
+    with ip_cache_lock:
+        cache = load_ip_cache()
+        existing = dict(cache.get(ip) or {}) if isinstance(cache.get(ip), dict) else {}
+        existing.update({
+            "ippure_fraud_score": ippure.get("ippure_fraud_score"),
+            "ippure_is_residential": ippure.get("ippure_is_residential"),
+            "ippure_is_broadcast": ippure.get("ippure_is_broadcast"),
+            "ippure_cached_at": now,
+        })
+        cache[ip] = existing
+        save_ip_cache(cache)
+
+
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     # 1. Read cache thread-safely
     with ip_cache_lock:
@@ -688,7 +724,14 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     # 3. Save cache thread-safely (reload & update to avoid overwrite of concurrent queries)
     with ip_cache_lock:
         cache = load_ip_cache()
-        cache.update(new_entries)
+        for ip, entry in new_entries.items():
+            existing = cache.get(ip)
+            if isinstance(existing, dict):
+                merged = dict(existing)
+                merged.update(entry)
+                cache[ip] = merged
+            else:
+                cache[ip] = entry
         save_ip_cache(cache)
 
     # 4. Enrich nodes with newly queried info

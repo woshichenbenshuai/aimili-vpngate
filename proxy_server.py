@@ -1,15 +1,107 @@
 #!/usr/bin/env python3
 from __future__ import annotations
 import base64
+from collections import deque
+import os
 import select
 import socket
 import threading
 import urllib.parse
 import time
-from typing import Any
+from typing import Any, Callable
 
 _upstream_lock = threading.RLock()
 _active_upstream: dict[str, Any] | None = None
+
+PROXY_DEGRADE_FAIL_THRESHOLD = int(os.environ.get("PROXY_DEGRADE_FAIL_THRESHOLD", "5"))
+PROXY_DEGRADE_WINDOW_SECONDS = int(os.environ.get("PROXY_DEGRADE_WINDOW_SECONDS", "300"))
+PROXY_DEGRADE_MIN_DIALS = int(os.environ.get("PROXY_DEGRADE_MIN_DIALS", "10"))
+PROXY_DEGRADE_MAX_SUCCESS_RATE = float(os.environ.get("PROXY_DEGRADE_MAX_SUCCESS_RATE", "0.25"))
+PROXY_DEGRADE_SLOW_MS = int(os.environ.get("PROXY_DEGRADE_SLOW_MS", "3500"))
+PROXY_DEGRADE_COOLDOWN_SECONDS = 15.0
+
+_stats_lock = threading.RLock()
+_dial_events: deque[tuple[float, bool, int]] = deque(maxlen=256)
+_consecutive_failures = 0
+_last_degrade_notify_at = 0.0
+_degrade_callback: Callable[[str, dict[str, Any]], None] | None = None
+
+
+def set_degrade_callback(callback: Callable[[str, dict[str, Any]], None] | None) -> None:
+    global _degrade_callback
+    with _stats_lock:
+        _degrade_callback = callback
+
+
+def reset_dial_stats() -> None:
+    global _consecutive_failures, _last_degrade_notify_at
+    with _stats_lock:
+        _dial_events.clear()
+        _consecutive_failures = 0
+        _last_degrade_notify_at = 0.0
+
+
+def _compute_dial_stats_locked(now: float) -> dict[str, Any]:
+    cutoff = now - max(10, PROXY_DEGRADE_WINDOW_SECONDS)
+    while _dial_events and _dial_events[0][0] < cutoff:
+        _dial_events.popleft()
+    total = len(_dial_events)
+    ok_count = sum(1 for _, ok, _ in _dial_events if ok)
+    fail_count = total - ok_count
+    slow_count = sum(1 for _, ok, ms in _dial_events if ok and ms >= PROXY_DEGRADE_SLOW_MS)
+    latencies = [ms for _, ok, ms in _dial_events if ok and ms > 0]
+    avg_ms = int(round(sum(latencies) / len(latencies))) if latencies else 0
+    success_rate = round(ok_count / total, 4) if total > 0 else 1.0
+
+    reason = ""
+    if PROXY_DEGRADE_FAIL_THRESHOLD > 0 and _consecutive_failures >= PROXY_DEGRADE_FAIL_THRESHOLD:
+        reason = f"consecutive_failures:{_consecutive_failures}"
+    elif total >= max(1, PROXY_DEGRADE_MIN_DIALS):
+        if (ok_count / total) <= PROXY_DEGRADE_MAX_SUCCESS_RATE:
+            reason = f"low_success_rate:{ok_count}/{total}"
+        elif ((fail_count + slow_count) / total) >= 0.85 and (ok_count / total) <= 0.5:
+            reason = f"severe_slow_degrade:{fail_count + slow_count}/{total}"
+
+    return {
+        "window_seconds": PROXY_DEGRADE_WINDOW_SECONDS,
+        "total": total,
+        "ok": ok_count,
+        "failed": fail_count,
+        "slow": slow_count,
+        "success_rate": success_rate,
+        "consecutive_failures": _consecutive_failures,
+        "avg_latency_ms": avg_ms,
+        "degraded": bool(reason),
+        "degrade_reason": reason,
+    }
+
+
+def get_dial_stats(now: float | None = None) -> dict[str, Any]:
+    current = time.time() if now is None else now
+    with _stats_lock:
+        return _compute_dial_stats_locked(current)
+
+
+def record_dial_result(ok: bool, latency_ms: int, now: float | None = None) -> dict[str, Any]:
+    global _consecutive_failures, _last_degrade_notify_at
+    current = time.time() if now is None else now
+    cb: Callable[[str, dict[str, Any]], None] | None = None
+    notify_reason = ""
+    with _stats_lock:
+        _dial_events.append((current, bool(ok), max(0, int(latency_ms))))
+        _consecutive_failures = 0 if ok else (_consecutive_failures + 1)
+        stats = _compute_dial_stats_locked(current)
+        if stats["degraded"] and _degrade_callback is not None:
+            if current - _last_degrade_notify_at >= PROXY_DEGRADE_COOLDOWN_SECONDS:
+                _last_degrade_notify_at = current
+                cb = _degrade_callback
+                notify_reason = stats["degrade_reason"]
+    if cb is not None and notify_reason:
+        try:
+            cb(notify_reason, stats)
+        except Exception:
+            pass
+    return stats
 
 
 def set_active_upstream(upstream: dict[str, Any] | None) -> None:
@@ -18,6 +110,7 @@ def set_active_upstream(upstream: dict[str, Any] | None) -> None:
     with _upstream_lock:
         if not upstream:
             _active_upstream = None
+            reset_dial_stats()
             return
         scheme = str(upstream.get("scheme") or "").strip().lower()
         host = str(upstream.get("host") or "").strip()
@@ -31,6 +124,7 @@ def set_active_upstream(upstream: dict[str, Any] | None) -> None:
             "username": str(upstream.get("username") or ""),
             "password": str(upstream.get("password") or ""),
         }
+        reset_dial_stats()
 
 
 def get_active_upstream() -> dict[str, Any] | None:
@@ -255,7 +349,7 @@ def _connect_via_http_connect(
         raise
 
 
-def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.socket:
+def _dial_outbound(address: tuple[str, int], timeout: float) -> socket.socket:
     host, port = address
     upstream = get_active_upstream()
     if upstream is not None:
@@ -288,6 +382,19 @@ def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.s
         raise err
     else:
         raise OSError("getaddrinfo returns empty list")
+
+
+def create_connection(address: tuple[str, int], timeout: float = 20) -> socket.socket:
+    started = time.monotonic()
+    try:
+        sock = _dial_outbound(address, timeout)
+    except Exception:
+        elapsed = max(1, int((time.monotonic() - started) * 1000))
+        record_dial_result(False, elapsed)
+        raise
+    elapsed = max(1, int((time.monotonic() - started) * 1000))
+    record_dial_result(True, elapsed)
+    return sock
 
 def relay(left: socket.socket, right: socket.socket) -> None:
     sockets = [left, right]

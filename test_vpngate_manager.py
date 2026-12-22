@@ -748,6 +748,18 @@ class MultiSourceTests(unittest.TestCase):
             "TARGET_VALID_NODES": str(manager.TARGET_VALID_NODES),
             "TARGET_VALID_COUNTRIES": str(manager.TARGET_VALID_COUNTRIES),
             "ALLOW_OPENVPN_PROXY_FLAG": "0",
+            "IPPURE_ENABLED": "1",
+            "IPPURE_URL": manager.IPPURE_URL,
+            "IPPURE_TIMEOUT_SECONDS": str(manager.IPPURE_TIMEOUT_SECONDS),
+            "IPPURE_MAX_FRAUD_SCORE": str(manager.IPPURE_MAX_FRAUD_SCORE),
+            "CONNECTIVITY_CHECK_ENABLED": "1",
+            "CONNECTIVITY_CHECK_URL": manager.CONNECTIVITY_CHECK_URL,
+            "CONNECTIVITY_CHECK_TIMEOUT_SECONDS": str(manager.CONNECTIVITY_CHECK_TIMEOUT_SECONDS),
+            "PROXY_DEGRADE_FAIL_THRESHOLD": str(manager.proxy_server.PROXY_DEGRADE_FAIL_THRESHOLD),
+            "PROXY_DEGRADE_WINDOW_SECONDS": str(manager.proxy_server.PROXY_DEGRADE_WINDOW_SECONDS),
+            "PROXY_DEGRADE_MIN_DIALS": str(manager.proxy_server.PROXY_DEGRADE_MIN_DIALS),
+            "PROXY_DEGRADE_MAX_SUCCESS_RATE": str(manager.proxy_server.PROXY_DEGRADE_MAX_SUCCESS_RATE),
+            "PROXY_DEGRADE_SLOW_MS": str(manager.proxy_server.PROXY_DEGRADE_SLOW_MS),
         }
         for key, value in expected_pairs.items():
             self.assertIn(f"{key}={value}", dockerfile)
@@ -1123,6 +1135,146 @@ class MultiSourceTests(unittest.TestCase):
             gate.set()
             server.shutdown()
             server.server_close()
+
+    def test_ippure_scoring_native_vs_broadcast_high_fraud_and_caching(self):
+        base_res = {
+            "ip": "41.90.1.50", "exit_ip": "41.90.1.50",
+            "ip_type": "residential", "quality": "normal",
+            "owner": "Safaricom Limited", "is_proxy": False, "is_hosting": False,
+        }
+        # 1. Native ultra-clean boosts residential score to 96
+        native = manager.apply_purity_score({
+            **base_res,
+            "ippure_fraud_score": 4, "ippure_is_residential": True, "ippure_is_broadcast": False,
+        })
+        self.assertEqual(native["purity_score"], 96)
+        self.assertEqual(native["purity_status"], "high")
+        self.assertTrue(manager.node_quality_allowed(native))
+
+        # 2. Broadcast residential gets penalized (-6) below native but remains usable
+        bcast = manager.apply_purity_score({
+            **base_res,
+            "ippure_fraud_score": 8, "ippure_is_residential": True, "ippure_is_broadcast": True,
+        })
+        self.assertEqual(bcast["purity_score"], 82)
+        self.assertIn("broadcast_ip", bcast["purity_reasons"])
+        self.assertTrue(manager.node_quality_allowed(bcast))
+        self.assertGreater(native["purity_score"], bcast["purity_score"])
+
+        # 3. High fraud score (> IPPURE_MAX_FRAUD_SCORE) is rejected
+        dirty = manager.apply_purity_score({
+            **base_res,
+            "ippure_fraud_score": 78, "ippure_is_residential": True, "ippure_is_broadcast": False,
+        })
+        self.assertLessEqual(dirty["purity_score"], 35)
+        self.assertIn("ippure_high_fraud:78", dirty["purity_reasons"])
+        self.assertFalse(manager.node_quality_allowed(dirty))
+
+        # 4. Non-residential flagged by IPPure drops below threshold
+        non_res = manager.apply_purity_score({
+            **base_res,
+            "ippure_fraud_score": 10, "ippure_is_residential": False, "ippure_is_broadcast": False,
+        })
+        self.assertEqual(non_res["purity_score"], 66)
+        self.assertIn("ippure_non_residential", non_res["purity_reasons"])
+        self.assertFalse(manager.node_quality_allowed(non_res))
+
+        # 5. fetch_ippure_info caches result and rejects mismatched rotating IP
+        cache_file = manager.DATA_DIR / "ip_cache.json"
+        good_json = '{"ip":"41.90.1.50","fraudScore":6,"isResidential":true,"isBroadcast":false}'
+        wrong_ip_json = '{"ip":"41.90.1.99","fraudScore":2,"isResidential":true,"isBroadcast":false}'
+        with patch.object(manager.vpn_utils, "DATA_DIR", manager.DATA_DIR), \
+             patch.object(manager.vpn_utils, "IP_CACHE_FILE", cache_file):
+            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=wrong_ip_json)):
+                self.assertIsNone(manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"]))
+            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=good_json)) as run:
+                first = manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"])
+                second = manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"])
+            self.assertEqual(run.call_count, 1)
+            self.assertEqual(first, {"ippure_fraud_score": 6, "ippure_is_residential": True, "ippure_is_broadcast": False})
+            self.assertEqual(second, first)
+
+    def test_reachability_check_and_anti_downgrade_stability_ranking(self):
+        with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout="204")):
+            ok, ms = manager.measure_reachability(["--noproxy", "*"])
+        self.assertTrue(ok)
+        self.assertGreaterEqual(ms, 1)
+
+        with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 28, stdout="000")):
+            ok_fail, ms_fail = manager.measure_reachability(["--noproxy", "*"])
+        self.assertFalse(ok_fail)
+        self.assertEqual(ms_fail, 0)
+
+        now = manager.time.time()
+        base = {
+            "probe_status": "available", "ip_type": "residential", "quality": "normal",
+            "is_hosting": False, "purity_status": "high", "exit_verified_at": now,
+            "source": "monosans", "upstream_source": "Monosans", "transport": "proxy",
+        }
+        incumbent = {
+            **base, "id": "incumbent", "ip": "41.90.1.1", "exit_ip": "41.90.1.1",
+            "purity_score": 96, "ippure_is_broadcast": False,
+            "reachability_ok": True, "reachability_ms": 180, "latency_ms": 180, "probe_successes": 4,
+        }
+        newcomer = {
+            **base, "id": "newcomer", "ip": "41.90.1.2", "exit_ip": "41.90.1.2",
+            "purity_score": 96, "ippure_is_broadcast": False,
+            "reachability_ok": True, "reachability_ms": 90, "latency_ms": 90, "probe_successes": 1,
+        }
+        broadcast = {
+            **base, "id": "broadcast", "ip": "41.90.1.3", "exit_ip": "41.90.1.3",
+            "purity_score": 82, "ippure_is_broadcast": True,
+            "reachability_ok": True, "reachability_ms": 70, "latency_ms": 70, "probe_successes": 5,
+        }
+        unreachable = {
+            **base, "id": "unreachable", "ip": "41.90.1.4", "exit_ip": "41.90.1.4",
+            "purity_score": 78, "ippure_is_broadcast": False,
+            "reachability_ok": False, "latency_ms": 60, "probe_successes": 2,
+        }
+        ranked = manager.sort_all_nodes([unreachable, broadcast, newcomer, incumbent])
+        self.assertEqual([n["id"] for n in ranked], ["incumbent", "newcomer", "broadcast", "unreachable"])
+
+    def test_proxy_server_sliding_window_degradation_triggers_immediate_wakeup(self):
+        ps = manager.proxy_server
+        ps.reset_dial_stats()
+        manager.proxy_check_wakeup.clear()
+        events = []
+
+        def fake_cb(reason, stats):
+            events.append((reason, stats))
+            manager.on_proxy_degraded(reason, stats)
+
+        ps.set_degrade_callback(fake_cb)
+        try:
+            with patch.object(manager, "active_openvpn_node_id", "node-1"), \
+                 patch.object(manager, "is_connecting", False), \
+                 patch.object(manager, "log_to_json"):
+                base_ts = 10000.0
+                # 1. Consecutive failure threshold triggers immediate wakeup
+                for i in range(ps.PROXY_DEGRADE_FAIL_THRESHOLD):
+                    st = ps.record_dial_result(False, 500, now=base_ts + i)
+                self.assertTrue(st["degraded"])
+                self.assertTrue(st["degrade_reason"].startswith("consecutive_failures:"))
+                self.assertTrue(manager.proxy_check_wakeup.is_set())
+                self.assertEqual(len(events), 1)
+
+                # 2. Sliding-window low success rate (2/10 = 20% <= 25%) without hitting consecutive cap
+                ps.reset_dial_stats()
+                manager.proxy_check_wakeup.clear()
+                events.clear()
+                pattern = [False, False, False, False, True, False, False, False, True, False]
+                for i, ok in enumerate(pattern):
+                    st2 = ps.record_dial_result(ok, 200, now=base_ts + 100 + i)
+                self.assertTrue(st2["degraded"])
+                self.assertEqual(st2["degrade_reason"], "low_success_rate:2/10")
+                self.assertTrue(manager.proxy_check_wakeup.is_set())
+                self.assertEqual(len(events), 1)
+        finally:
+            ps.set_degrade_callback(None)
+            ps.reset_dial_stats()
+            manager.proxy_check_wakeup.clear()
+        self.assertEqual(ps.get_dial_stats()["total"], 0)
+        self.assertFalse(ps.get_dial_stats()["degraded"])
 
 
 if __name__ == "__main__":

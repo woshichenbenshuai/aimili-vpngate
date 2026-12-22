@@ -94,7 +94,7 @@ sudo apt-get update
 
 管理页显示**独立纯净出口数和实测地区数**。选择“仅看纯净出口（去重）”可以按实际出口筛选。多个节点共用同一出口 IP 时只计一次。地区菜单按已验证出口数量排序，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
 
-探测时通过临时 TUN 接口访问 HTTPS 查 IP 服务，用返回的公网 IPv4 批量查询 IP-API 的运营商、地区、代理和机房标志。IP-API 没有返回时使用备用 IP 归属渠道，备用响应必须同时提供代理、VPN、Tor 和机房安全字段才会被采纳。只有近期探测成功、识别为住宅或移动网络、纯度达到 `MIN_PURITY_SCORE=70` 且通过前缀与运营商检查的出口，才进入自动切换池。旧版本仅测试过入口的节点需要重新验证。纯度是基于 IP 分类数据的估计，不能保证某个网站会接受该出口。
+探测时通过临时 TUN 接口或上游代理访问 HTTPS 查 IP 服务，并行校验 `generate_204` 真实海外连通性及 `my.ippure.com/v1/info`（风险分 `fraudScore`、真住宅 `isResidential` 与原生/广播 `isBroadcast`，7 天缓存、接口异常自动降级），再结合 IP-API 批量归属与 `ipwho.is` 兜底综合打分。只有近期探测成功、识别为住宅或移动网络、纯度达到 `MIN_PURITY_SCORE=70`、风险分不超 `IPPURE_MAX_FRAUD_SCORE=50` 且通过前缀与运营商检查的出口才进入自动切换池，排序按纯度、真实可达性、原生优先、连续稳定次数与实测延迟综合防降级。本地代理网关同步监测真实流量滑动窗口拨号成功率，遇到连续失败或劣化立即唤醒健康检查与自愈切换。
 
 调度整合 OpenVPN 来源（PublicVPNList、VPNGate 主站及官方镜像、`VPNGatePool` 滚动池在线节点、`AutoOVPN`）与高活率公开 SOCKS5/HTTP 代理池（`Monosans`、`ProxyScrape v4`，并保留可选 `Proxifly`），优先补齐缺少出口的地区，轮换上游来源，单轮同一主机只测一个端口。OpenVPN 节点走 `tun0` 策略路由，SOCKS5/HTTP 节点由本地网关直链上游转发，断线均阻断（502）不回退至本机公网 IP。配置保存在 `vpngate_data/configs/`；PublicVPNList 与 VPNGatePool 均在检测或连接时按需下载并校验 SHA-256。
 
@@ -113,6 +113,9 @@ sudo apt-get update
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 启用上游 SOCKS5/HTTP 代理池（默认 `Monosans` + `ProxyScrape v4`）及单节点 HTTPS 出口检测超时秒数 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
+| `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 二次纯度复核（风险分/原生/广播）及风险分硬拦截上限 |
+| `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / gstatic 204 | 探测出口时并行执行 `generate_204` 真实海外连通性与延迟校验 |
+| `PROXY_DEGRADE_FAIL_THRESHOLD` / `PROXY_DEGRADE_MAX_SUCCESS_RATE` | 5 / 0.25 | 网关真实流量连续拨号失败阈值与 5 分钟滑动窗口成功率劣化阈值（触发秒级自愈复测） |
 | `IP_INFO_FALLBACK_URL` / `IP_INFO_FALLBACK_WORKERS` | ipwho.is / 4 | ip-api 批量查询缺失时的备用出口归属渠道和并发数 |
 | `FETCH_INTERVAL_SECONDS` / `CHECK_INTERVAL_SECONDS` | 960 / 960 | 自动刷新目录的最短间隔和常规维护间隔 |
 | `PROBE_RECHECK_INTERVAL_SECONDS` | 21600 | 6 小时后成功记录到期，重新验证后才计入 |
@@ -141,7 +144,7 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * PublicVPNList and VPNGatePool profiles are downloaded lazily with SHA-256 verification when a node is tested or connected, while metadata is refreshed in bulk.
    * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.
    * Deny-listed IP prefixes remain blocked for every source; downloaded profiles are size-limited, hash-checked when available, and stored with restricted permissions.
-   * Measures each public exit over its own temporary tunnel or upstream proxy. Only fresh residential/mobile exits passing the purity and provider checks enter the pool (optional `ALLOW_OPENVPN_PROXY_FLAG=1` relaxes `proxy=true` for non-hosting residential OpenVPN ISPs only). The dashboard counts distinct exit IPs and measured countries.
+   * Measures each public exit over its own temporary tunnel or upstream proxy, verifying `generate_204` reachability and enriching purity with `ip-api.com`, `ipwho.is`, and `my.ippure.com/v1/info` (`fraudScore`, `isResidential`, `isBroadcast`). Only fresh residential/mobile exits passing purity and provider checks enter the pool (ranked by purity, reachability, native vs broadcast, consecutive stability, and latency); the local proxy gateway also monitors live dial success rates to trigger immediate health re-checks and failover on degradation.
    * Targets 100 distinct exits across 50 countries by default. Each cycle checks up to 160 candidates in batches of 20, with up to 10 workers per batch. Actual availability depends on upstream supply and connectivity.
 2. 🔒 **Anti-Lockout Routing (Policy Routing)**:
    * Directs traffic from the virtual adapter `tun0` to a customized routing table (Table 100) without altering the system's default gateway.

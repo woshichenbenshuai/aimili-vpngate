@@ -173,6 +173,20 @@ MIN_PURITY_SCORE = int(os.environ.get("MIN_PURITY_SCORE", "70"))
 ALLOW_OPENVPN_PROXY_FLAG = os.environ.get("ALLOW_OPENVPN_PROXY_FLAG", "0").strip().lower() in {
     "1", "true", "yes", "on",
 }
+IPPURE_ENABLED = os.environ.get("IPPURE_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+IPPURE_URL = os.environ.get("IPPURE_URL", "https://my.ippure.com/v1/info")
+IPPURE_TIMEOUT_SECONDS = int(os.environ.get("IPPURE_TIMEOUT_SECONDS", "8"))
+IPPURE_MAX_FRAUD_SCORE = int(os.environ.get("IPPURE_MAX_FRAUD_SCORE", "50"))
+CONNECTIVITY_CHECK_ENABLED = os.environ.get("CONNECTIVITY_CHECK_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+CONNECTIVITY_CHECK_URL = os.environ.get(
+    "CONNECTIVITY_CHECK_URL",
+    "https://www.gstatic.com/generate_204",
+)
+CONNECTIVITY_CHECK_TIMEOUT_SECONDS = int(os.environ.get("CONNECTIVITY_CHECK_TIMEOUT_SECONDS", "5"))
 SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
@@ -251,6 +265,7 @@ BLACKLIST_FILE = DATA_DIR / "blacklist.json"
 lock = threading.RLock()
 maintenance_lock = threading.Lock()
 collector_wakeup = threading.Event()
+proxy_check_wakeup = threading.Event()
 active_sessions: dict[str, float] = {}
 active_openvpn_process: subprocess.Popen[str] | None = None
 active_openvpn_node_id = ""
@@ -494,6 +509,17 @@ def get_state() -> dict[str, Any]:
     state.setdefault("proxifly_https_url", PROXIFLY_HTTPS_URL)
     state.setdefault("proxifly_limit", PROXIFLY_LIMIT)
     state.setdefault("allow_openvpn_proxy_flag", ALLOW_OPENVPN_PROXY_FLAG)
+    state.setdefault("ippure_enabled", IPPURE_ENABLED)
+    state.setdefault("ippure_url", IPPURE_URL)
+    state.setdefault("ippure_timeout_seconds", IPPURE_TIMEOUT_SECONDS)
+    state.setdefault("ippure_max_fraud_score", IPPURE_MAX_FRAUD_SCORE)
+    state.setdefault("connectivity_check_enabled", CONNECTIVITY_CHECK_ENABLED)
+    state.setdefault("connectivity_check_url", CONNECTIVITY_CHECK_URL)
+    state.setdefault("connectivity_check_timeout_seconds", CONNECTIVITY_CHECK_TIMEOUT_SECONDS)
+    state.setdefault("proxy_degrade_fail_threshold", proxy_server.PROXY_DEGRADE_FAIL_THRESHOLD)
+    state.setdefault("proxy_degrade_window_seconds", proxy_server.PROXY_DEGRADE_WINDOW_SECONDS)
+    state.setdefault("proxy_degrade_min_dials", proxy_server.PROXY_DEGRADE_MIN_DIALS)
+    state.setdefault("proxy_degrade_max_success_rate", proxy_server.PROXY_DEGRADE_MAX_SUCCESS_RATE)
     state.setdefault("ip_info_fallback_url", vpn_utils.IP_INFO_FALLBACK_URL)
     state.setdefault("ip_info_fallback_workers", vpn_utils.IP_INFO_FALLBACK_WORKERS)
     state.setdefault("max_node_list", MAX_NODE_LIST)
@@ -526,6 +552,7 @@ def get_state() -> dict[str, Any]:
     state["is_maintaining"] = maintenance_lock.locked()
     state["is_connecting"] = bool(is_connecting)
     state["active_node_transport"] = active_node_transport
+    state["proxy_dial_stats"] = proxy_server.get_dial_stats()
 
     return state
 
@@ -1514,6 +1541,35 @@ def apply_purity_score(info: dict[str, Any], allow_proxy_flag: bool = False) -> 
         score = 0
         reasons.append("blocked_exit_prefix")
 
+    ippure_fraud = info.get("ippure_fraud_score")
+    if ippure_fraud is not None and not isinstance(ippure_fraud, bool):
+        fraud_val = parse_int(ippure_fraud)
+        is_res = info.get("ippure_is_residential")
+        is_bcast = info.get("ippure_is_broadcast")
+        if is_res is False:
+            score -= 22
+            reasons.append("ippure_non_residential")
+        if is_bcast is True:
+            score -= 6
+            reasons.append("broadcast_ip")
+        if score > 0:
+            if fraud_val > IPPURE_MAX_FRAUD_SCORE:
+                score = min(score, 35)
+                reasons.append(f"ippure_high_fraud:{fraud_val}")
+            elif fraud_val > 35:
+                score -= 12
+                reasons.append(f"ippure_elevated_risk:{fraud_val}")
+            elif fraud_val > 20:
+                score -= 4
+            elif fraud_val <= 10 and is_res is True and is_bcast is False:
+                score += 8
+            elif fraud_val <= 20 and is_res is True and is_bcast is False:
+                score += 4
+
+    if info.get("reachability_ok") is False:
+        score -= 10
+        reasons.append("reachability_failed")
+
     score = max(0, min(100, int(score)))
     if not ip_type or ip_type == "normal":
         status = "unknown"
@@ -1607,9 +1663,11 @@ def finalize_probe_result(
         for key in (
             "owner", "asn", "as_name", "location", "ip_type", "quality",
             "exit_country", "is_proxy", "is_hosting", "is_mobile",
+            "ippure_fraud_score", "ippure_is_residential", "ippure_is_broadcast",
+            "reachability_ok", "reachability_ms",
         ):
             if key in enrichment:
-                result[key] = enrichment.get(key, "")
+                result[key] = enrichment.get(key)
         allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and node_transport(base) == "openvpn")
         apply_purity_score(result, allow_proxy_flag=allow_proxy)
         effective = {**base, **result}
@@ -1622,6 +1680,8 @@ def finalize_probe_result(
         for key in (
             "owner", "asn", "as_name", "location", "ip_type", "quality",
             "is_proxy", "is_hosting", "is_mobile",
+            "ippure_fraud_score", "ippure_is_residential", "ippure_is_broadcast",
+            "reachability_ok", "reachability_ms",
             "purity_score", "purity_status", "purity_reasons",
         ):
             if key in base:
@@ -1643,8 +1703,12 @@ def finalize_probe_result(
     result["probe_failures"] = failures
     return result
 
-def enrich_exit_ip(ip: str, allow_proxy_flag: bool = False) -> dict[str, Any]:
-    info = {
+def enrich_exit_ip(
+    ip: str,
+    allow_proxy_flag: bool = False,
+    extra_info: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    info: dict[str, Any] = {
         "ip": ip,
         "remote_host": ip,
         "owner": "",
@@ -1656,6 +1720,10 @@ def enrich_exit_ip(ip: str, allow_proxy_flag: bool = False) -> dict[str, Any]:
     }
     if ip:
         vpn_utils.enrich_ip_info([info])
+    if extra_info:
+        for key, value in extra_info.items():
+            if value is not None:
+                info[key] = value
     info["ip_type"] = (info.get("ip_type") or "normal").lower()
     return apply_purity_score(info, allow_proxy_flag=allow_proxy_flag)
 
@@ -2730,18 +2798,31 @@ def active_node_running() -> bool:
         return bool(active_openvpn_node_id and proxy_server.get_active_upstream() is not None)
     return active_openvpn_running()
 
+def node_rank_key(n: dict[str, Any]) -> tuple:
+    reach_rank = 0 if n.get("reachability_ok") is True else 1 if n.get("reachability_ok") is None else 2
+    native_rank = 0 if n.get("ippure_is_broadcast") is False else 1 if n.get("ippure_is_broadcast") is None else 2
+    stability_tier = min(5, max(0, parse_int(n.get("probe_successes"))))
+    eff_latency = parse_int(n.get("reachability_ms")) or parse_int(n.get("latency_ms")) or 999999
+    return (
+        -parse_int(n.get("purity_score")),
+        reach_rank,
+        native_rank,
+        -stability_tier,
+        source_priority(n),
+        parse_int(n.get("sessions")),
+        eff_latency,
+        -parse_int(n.get("speed")),
+        -parse_int(n.get("score")),
+    )
+
+
 def sort_all_nodes(nodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
     available_nodes = sorted(
         [n for n in nodes if n.get("probe_status") == "available" or n.get("active")],
         key=lambda n: (
             0 if n.get("active") else 1,
             0 if node_quality_allowed(n) else 1,
-            -parse_int(n.get("purity_score")),
-            source_priority(n),
-            parse_int(n.get("sessions")),
-            parse_int(n.get("latency_ms")) or 999999,
-            -parse_int(n.get("speed")),
-            -parse_int(n.get("score")),
+            node_rank_key(n),
         )
     )
     untested_nodes = sorted(
@@ -2816,6 +2897,108 @@ def measure_exit_ip(dev: str | None = None) -> tuple[str, int]:
     raise RuntimeError("无法通过 VPN 隧道确认公网出口 IP")
 
 
+def fetch_ippure_info(expected_ip: str, transport_args: list[str]) -> dict[str, Any] | None:
+    if not IPPURE_ENABLED or not IPPURE_URL or not expected_ip:
+        return None
+    cached = vpn_utils.get_cached_ippure(expected_ip)
+    if cached is not None:
+        return cached
+    timeout = max(3, IPPURE_TIMEOUT_SECONDS)
+    try:
+        res = subprocess.run(
+            [
+                "curl", "-q", "-4", "-fsS",
+                "--max-time", str(timeout),
+                "--max-filesize", "4096",
+                *transport_args,
+                IPPURE_URL,
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 2,
+        )
+        if res.returncode != 0 or not res.stdout.strip():
+            return None
+        payload = json.loads(res.stdout)
+        if not isinstance(payload, dict):
+            return None
+        reported_ip = str(payload.get("ip") or "").strip()
+        if reported_ip and reported_ip != expected_ip:
+            return None
+        fraud = payload.get("fraudScore")
+        is_res = payload.get("isResidential")
+        is_bcast = payload.get("isBroadcast")
+        if (
+            isinstance(fraud, bool)
+            or not isinstance(fraud, (int, float))
+            or not isinstance(is_res, bool)
+            or not isinstance(is_bcast, bool)
+        ):
+            return None
+        parsed = {
+            "ippure_fraud_score": max(0, min(100, int(round(fraud)))),
+            "ippure_is_residential": is_res,
+            "ippure_is_broadcast": is_bcast,
+        }
+        vpn_utils.save_cached_ippure(expected_ip, parsed)
+        return parsed
+    except (ValueError, OSError, subprocess.TimeoutExpired):
+        return None
+
+
+def measure_reachability(transport_args: list[str]) -> tuple[bool, int] | None:
+    if not CONNECTIVITY_CHECK_ENABLED or not CONNECTIVITY_CHECK_URL:
+        return None
+    timeout = max(2, CONNECTIVITY_CHECK_TIMEOUT_SECONDS)
+    try:
+        started = time.monotonic()
+        res = subprocess.run(
+            [
+                "curl", "-q", "-4", "-sS",
+                "-o", os.devnull,
+                "-w", "%{http_code}",
+                "--max-time", str(timeout),
+                *transport_args,
+                CONNECTIVITY_CHECK_URL,
+            ],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout + 2,
+        )
+        elapsed = max(1, int((time.monotonic() - started) * 1000))
+        code = res.stdout.strip()
+        if res.returncode == 0 and code in ("204", "200"):
+            return True, elapsed
+        return False, 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False, 0
+
+
+def probe_transport_extras(expected_ip: str, transport_args: list[str]) -> dict[str, Any]:
+    extras: dict[str, Any] = {}
+    need_ippure = bool(IPPURE_ENABLED and IPPURE_URL and expected_ip)
+    need_reach = bool(CONNECTIVITY_CHECK_ENABLED and CONNECTIVITY_CHECK_URL)
+    if not need_ippure and not need_reach:
+        return extras
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=2) as pool:
+        f_ip = pool.submit(fetch_ippure_info, expected_ip, transport_args) if need_ippure else None
+        f_rc = pool.submit(measure_reachability, transport_args) if need_reach else None
+        if f_ip is not None:
+            try:
+                ippure = f_ip.result()
+                if ippure:
+                    extras.update(ippure)
+            except Exception:
+                pass
+        if f_rc is not None:
+            try:
+                reach = f_rc.result()
+                if reach is not None:
+                    extras["reachability_ok"] = bool(reach[0])
+                    if reach[1] > 0:
+                        extras["reachability_ms"] = int(reach[1])
+            except Exception:
+                pass
+    return extras
+
+
 def get_host_public_ip() -> str:
     global _host_public_ip
     if _host_public_ip is not None:
@@ -2870,7 +3053,11 @@ def probe_proxy(node: dict[str, Any]) -> tuple[str, int]:
             if ip.is_global and not ip.is_multicast:
                 if host_ip and str(ip) == host_ip:
                     raise RuntimeError("代理出口与本机公网 IP 相同，已拒绝")
-                return str(ip), max(1, int((time.monotonic() - started) * 1000))
+                elapsed = max(1, int((time.monotonic() - started) * 1000))
+                extras = probe_transport_extras(str(ip), ["--noproxy", "", "--proxy", proxy_url])
+                if extras:
+                    node["_probe_extras"] = extras
+                return str(ip), parse_int(extras.get("reachability_ms")) or elapsed
         except RuntimeError:
             raise
         except (ValueError, OSError, subprocess.TimeoutExpired):
@@ -2897,7 +3084,11 @@ def probe_tunnel(node: dict[str, Any]) -> tuple[str, int]:
         if not ok or process is None:
             raise RuntimeError(message)
         with probe_route(idx) as dev:
-            return measure_exit_ip(dev)
+            ip, latency = measure_exit_ip(dev)
+            extras = probe_transport_extras(ip, ["--noproxy", "*", "--interface", f"if!{dev}"])
+            if extras:
+                node["_probe_extras"] = extras
+            return ip, parse_int(extras.get("reachability_ms")) or latency
     finally:
         try:
             stop_process(process)
@@ -2941,7 +3132,11 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
                 resolved_meta["remote_host"] = probe_copy["remote_host"]
             try:
                 ip, latency = future.result()
-                measurements[node["id"]] = ({"ip": ip}, latency, resolved_meta)
+                info_item: dict[str, Any] = {"ip": ip}
+                extras = probe_copy.pop("_probe_extras", None)
+                if isinstance(extras, dict):
+                    info_item.update(extras)
+                measurements[node["id"]] = (info_item, latency, resolved_meta)
             except Exception as exc:
                 res = finalize_probe_result(node, False, str(exc), 0)
                 res.update(resolved_meta)
@@ -2986,16 +3181,7 @@ def auto_switch_node(attempt: int = 0) -> None:
         blacklist = load_blacklist()
         candidates = [n for n in nodes if node_ready(n) and not n.get("active")
                       and not is_blacklisted(n, blacklist)]
-        candidates.sort(
-            key=lambda n: (
-                -parse_int(n.get("purity_score")),
-                source_priority(n),
-                parse_int(n.get("sessions")),
-                parse_int(n.get("latency_ms")) or 999999,
-                -parse_int(n.get("speed")),
-                -parse_int(n.get("score")),
-            )
-        )
+        candidates.sort(key=node_rank_key)
         
     if candidates:
         next_node = candidates[0]
@@ -3119,6 +3305,7 @@ def connect_node(node_id: str) -> str:
             active_openvpn_process = process
             active_openvpn_node_id = node_id
             active_node_transport = "openvpn"
+            proxy_server.reset_dial_stats()
             
             set_state(active_node_latency="配置路由", last_check_message="正在配置策略路由规则与流量转发...")
             setup_policy_routing("tun0")
@@ -3287,6 +3474,8 @@ def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | Non
             "probe_successes", "probe_failures", "consecutive_failures",
             "last_success_at", "last_failure_at", "owner", "asn", "as_name",
             "location", "ip_type", "quality", "is_proxy", "is_hosting", "is_mobile",
+            "ippure_fraud_score", "ippure_is_residential", "ippure_is_broadcast",
+            "reachability_ok", "reachability_ms",
             "purity_score", "purity_status", "exit_ip",
             "purity_reasons", "exit_country", "exit_verified_at",
         ):
@@ -4901,6 +5090,26 @@ function purityBadgeHtml(n) {
   return `<span class="badge ${cls}">${score} 分</span>`;
 }
 
+function ippureTagsHtml(n) {
+  const parts = [];
+  if (n && typeof n.ippure_is_broadcast === "boolean") {
+    parts.push(
+      n.ippure_is_broadcast
+        ? `<span class="badge badge-warn" style="padding: 1px 6px; font-size: 11px;">广播</span>`
+        : `<span class="badge badge-ok" style="padding: 1px 6px; font-size: 11px;">原生</span>`
+    );
+  }
+  if (n && n.ippure_fraud_score !== undefined && n.ippure_fraud_score !== null && n.ippure_fraud_score !== "") {
+    const f = Number(n.ippure_fraud_score);
+    const cls = f <= 10 ? "badge-ok" : f <= 25 ? "badge-info" : f <= 50 ? "badge-warn" : "badge-err";
+    parts.push(`<span class="badge ${cls}" style="padding: 1px 6px; font-size: 11px;">风险 ${f}</span>`);
+  }
+  if (n && n.reachability_ok === false) {
+    parts.push(`<span class="badge badge-err" style="padding: 1px 6px; font-size: 11px;">204失败</span>`);
+  }
+  return parts.join(" ");
+}
+
 function updateCountryFilter() {
   const select = $("country_filter");
   const prev = select.value;
@@ -5023,15 +5232,19 @@ function renderKPIs(activeNode) {
   proxyEl.dataset.copy = proxyAddr;
 
   const proxyBadge = $("kpi_proxy_badge");
+  const dial = state.proxy_dial_stats || {};
+  const dialHint = dial.total > 0
+    ? ` · 近${Math.round((dial.window_seconds || 300) / 60)}分拨号 ${Math.round((dial.success_rate || 0) * 100)}% (${dial.ok}/${dial.total})`
+    : "";
   if (state.proxy_ok) {
-    proxyBadge.className = "badge badge-ok";
-    proxyBadge.innerHTML = `<span class="dot dot-pulse"></span>出口正常`;
+    proxyBadge.className = dial.degraded ? "badge badge-warn" : "badge badge-ok";
+    proxyBadge.innerHTML = `<span class="dot dot-pulse"></span>${dial.degraded ? "出口波动" : "出口正常"}`;
     const lat = state.proxy_latency_ms ? ` · ${state.proxy_latency_ms} ms` : "";
-    $("kpi_proxy_sub").textContent = `实测出口：${state.proxy_ip || "-"}${lat}`;
+    $("kpi_proxy_sub").textContent = `出口：${state.proxy_ip || "-"}${lat}${dialHint}`;
   } else if (activeNode) {
     proxyBadge.className = "badge badge-err";
     proxyBadge.textContent = "出口异常";
-    $("kpi_proxy_sub").textContent = state.proxy_error || "代理出口连通性检测未通过";
+    $("kpi_proxy_sub").textContent = (state.proxy_error || "代理出口连通性检测未通过") + dialHint;
   } else {
     proxyBadge.className = "badge badge-muted";
     proxyBadge.textContent = "未连接";
@@ -5096,6 +5309,7 @@ function renderActiveCard(activeNode) {
               <span class="mono" style="color: var(--text-secondary);">入口 ${esc(endpoint)}</span>
               ${latencyBadgeHtml(latMs)}
               ${purityBadgeHtml(activeNode)}
+              ${ippureTagsHtml(activeNode)}
             </div>
             <div class="active-meta">
               <span>位置：<strong>${esc(loc)}</strong></span>
@@ -5244,7 +5458,10 @@ function render() {
         </td>
         <td>
           <div class="cell-stack">
-            ${purityBadgeHtml(n)}
+            <div style="display: flex; flex-wrap: wrap; gap: 4px; align-items: center;">
+              ${purityBadgeHtml(n)}
+              ${ippureTagsHtml(n)}
+            </div>
             <span class="cell-sub">${esc(translateIpType(n.ip_type))}</span>
           </div>
         </td>
@@ -5662,17 +5879,36 @@ def check_proxy_health() -> dict[str, Any]:
             host_ip = get_host_public_ip()
             if host_ip and ip == host_ip:
                 return {"ok": False, "ip": ip, "error": "Proxy egress matched host IP."}
+        extras = probe_transport_extras(
+            ip,
+            ["--noproxy", "", "--proxy", f"socks5h://127.0.0.1:{LOCAL_PROXY_PORT}"],
+        )
         allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and active_node_transport != "proxy")
-        info = enrich_exit_ip(ip, allow_proxy_flag=allow_proxy)
+        info = enrich_exit_ip(ip, allow_proxy_flag=allow_proxy, extra_info=extras)
+        if extras.get("reachability_ms"):
+            latency = parse_int(extras["reachability_ms"])
     except Exception as exc:
         return {"ok": False, "error": f"Proxy egress test failed: {exc}"}
     info["latency_ms"] = latency
     effective = {**info, "transport": active_node_transport or "openvpn"}
-    info["ok"] = node_quality_allowed(effective)
+    info["ok"] = node_quality_allowed(effective) and info.get("reachability_ok") is not False
     if not info["ok"]:
         reasons = ", ".join(info.get("purity_reasons") or []) or "quality_policy"
         info["error"] = f"Exit IP quality rejected: {reasons}. Minimum purity score: {MIN_PURITY_SCORE}"
     return info
+
+
+def on_proxy_degraded(reason: str, stats: dict[str, Any]) -> None:
+    if not active_openvpn_node_id or is_connecting:
+        return
+    msg = (
+        f"网关真实流量监测到出口劣化 ({reason}, "
+        f"近{stats.get('window_seconds', 300)}s 成功 {stats.get('ok', 0)}/{stats.get('total', 0)})，"
+        "立即唤醒健康复测与自愈切换"
+    )
+    print(f"[自愈] {msg}", flush=True)
+    log_to_json("WARNING", "Proxy", msg)
+    proxy_check_wakeup.set()
 
 
 def background_proxy_checker() -> None:
@@ -5690,6 +5926,8 @@ def background_proxy_checker() -> None:
             if checked_id != active_openvpn_node_id or is_connecting:
                 continue
             if res["ok"]:
+                if proxy_server.get_dial_stats().get("degraded"):
+                    proxy_server.reset_dial_stats()
                 identity = (checked_id, res["ip"], res.get("exit_country"), res.get("purity_score"))
                 if checked_id and (identity != last_record or time.time() - last_record_at >= min(300, PROBE_RECHECK_INTERVAL_SECONDS / 2)):
                     record_connection_result(checked_id, "已验证代理出口", res)
@@ -5737,7 +5975,8 @@ def background_proxy_checker() -> None:
         except Exception as e:
             print(f"[错误] 代理后台检测发生异常: {e}", flush=True)
             log_to_json("ERROR", "Proxy", f"检测守护线程发生异常: {e}")
-        time.sleep(30)
+        proxy_check_wakeup.wait(30)
+        proxy_check_wakeup.clear()
 
 def active_node_pinger() -> None:
     global active_openvpn_node_id, is_connecting
@@ -6144,6 +6383,17 @@ def main() -> None:
             "proxifly_https_url": PROXIFLY_HTTPS_URL,
             "proxifly_limit": PROXIFLY_LIMIT,
             "allow_openvpn_proxy_flag": ALLOW_OPENVPN_PROXY_FLAG,
+            "ippure_enabled": IPPURE_ENABLED,
+            "ippure_url": IPPURE_URL,
+            "ippure_timeout_seconds": IPPURE_TIMEOUT_SECONDS,
+            "ippure_max_fraud_score": IPPURE_MAX_FRAUD_SCORE,
+            "connectivity_check_enabled": CONNECTIVITY_CHECK_ENABLED,
+            "connectivity_check_url": CONNECTIVITY_CHECK_URL,
+            "connectivity_check_timeout_seconds": CONNECTIVITY_CHECK_TIMEOUT_SECONDS,
+            "proxy_degrade_fail_threshold": proxy_server.PROXY_DEGRADE_FAIL_THRESHOLD,
+            "proxy_degrade_window_seconds": proxy_server.PROXY_DEGRADE_WINDOW_SECONDS,
+            "proxy_degrade_min_dials": proxy_server.PROXY_DEGRADE_MIN_DIALS,
+            "proxy_degrade_max_success_rate": proxy_server.PROXY_DEGRADE_MAX_SUCCESS_RATE,
             "ip_info_fallback_url": vpn_utils.IP_INFO_FALLBACK_URL,
             "ip_info_fallback_workers": vpn_utils.IP_INFO_FALLBACK_WORKERS,
             "max_node_list": MAX_NODE_LIST,
@@ -6170,6 +6420,7 @@ def main() -> None:
             "available_nodes": 0,
         },
     )
+    proxy_server.set_degrade_callback(on_proxy_degraded)
     threading.Thread(target=proxy_server.start_proxy_server, args=(LOCAL_PROXY_HOST, LOCAL_PROXY_PORT), daemon=True).start()
     
     # Wait for the gateway to officially start
