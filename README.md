@@ -27,6 +27,29 @@ bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/ma
 
 ---
 
+### 手机和电脑直连 SOCKS5
+
+服务器本机可以直接使用 `socks5://127.0.0.1:8317`。这个端口免认证，请保持仅本机可访问。
+
+远程入口默认关闭。先在云安全组和主机防火墙中将 TCP `8318` 限制为自己的客户端公网 IP。然后在运行 AimiliVPN 的 **Linux 宿主机** 上，进入本仓库目录执行以下命令。Docker 和 systemd 部署都适用，宿主机需要 systemd、Python 3.8+ 和 curl。
+
+```bash
+sudo python3 socks5_link.py enable
+```
+
+命令自动检测服务器公网 IPv4，生成独立账号密码，输出 `socks5://用户名:密码@服务器地址:8318`，并通过本机回环检测认证和代理出口。请核对链接中的地址与 VPS 公网地址一致。公网可达性需要在客户端上验证。如果客户端不支持粘贴链接，选择 SOCKS5，分别填写地址、端口、用户名和密码，开启代理端 DNS 解析。
+
+入口只支持 TCP CONNECT。认证成功后流量转至本机网关，网关不可用时连接关闭。切换出口或重启服务器后链接仍有效。**SOCKS5 认证和传输本身不加密**，请妥善保管链接，在不可信网络上使用加密隧道。
+
+| 操作 | 宿主机命令 |
+| --- | --- |
+| 查看链接并检查出口 | `sudo python3 socks5_link.py show` |
+| 指定指向服务器的域名和端口 | `sudo python3 socks5_link.py enable --host vpn.example.org --port 8318` |
+| 更换账号密码并断开已有连接 | `sudo python3 socks5_link.py rotate` |
+| 关闭远程入口并撤销链接 | `sudo python3 socks5_link.py disable` |
+
+若本机网关使用其他端口，在 `enable` 后加 `--gateway-port 端口号`。重复启用会更新并重启独立的 `aimilivpn-socks5.service`，保留现有账号密码。凭据保存在宿主机的 `/etc/aimilivpn-socks5.json`（权限 `0600`）。卸载主程序前请先关闭远程入口并撤销防火墙放行规则。
+
 ### 🛠️ 快捷命令行 (CLI)
 
 安装成功后，系统会在全局注册 `ml` 快捷管理指令，直接运行 `ml` 可打开图形化交互终端，也可通过以下指令执行：
@@ -172,6 +195,12 @@ bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/ma
 ```
 
 ---
+
+### Remote SOCKS5 access
+
+Keep the unauthenticated local gateway `127.0.0.1:8317` private. For direct TCP access, restrict port `8318` to your client IP in the cloud and host firewalls. Run `sudo python3 socks5_link.py enable` from this checkout on the Linux host with systemd, Python 3.8+ and curl. This works with either Docker or a native installation. The command prints a private `socks5://user:password@host:8318` URL and checks authentication and egress over loopback. Use `--host vpn.example.org` to override the detected public address.
+
+Use `show` to retrieve the URL, `rotate` to replace credentials or `disable` to remove the separate service before uninstalling. SOCKS5 credentials and traffic travel in cleartext at the proxy layer. Use an encrypted tunnel on untrusted networks.
 
 ### 🛠️ CLI Helper Commands
 
