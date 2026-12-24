@@ -123,6 +123,20 @@ class IPLarkIntegrationTests(unittest.TestCase):
         self.assertTrue(m.node_ready(m.cached_nodes()[0]))
         self.assertEqual(m.get_state()["proxy_ippure_fraud_score"], 5)
 
+    def test_startup_rechecks_a_fresh_candidate_before_slow_directory_fetch(self):
+        node = dict(self.node, active=False)
+        with patch.object(m, "active_node_running", return_value=False), \
+             patch.object(m, "cached_nodes", return_value=[node]), patch.object(m, "auto_switch_node") as switch:
+            m.restore_cached_exit()
+            switch.assert_called_once_with()
+            node["exit_verified_at"] = 0
+            m.restore_cached_exit()
+            node.update(exit_verified_at=NOW, reachability_ok=False)
+            m.restore_cached_exit()
+            node.update(reachability_ok=True, probe_status="unavailable")
+            m.restore_cached_exit()
+            self.assertEqual(switch.call_count, 1)
+
     def test_manual_probe_reaches_browser_while_tunnel_is_bound(self):
         self.node.update(transport="openvpn", active=False)
         m.write_json(m.NODES_FILE, [self.node])

@@ -4446,7 +4446,20 @@ def start_maintenance_async(
     return True, start_msg
 
 
+def restore_cached_exit() -> None:
+    """Verify a recent candidate before the first potentially slow directory refresh."""
+    if active_node_running() or is_connecting:
+        return
+    now = time.time()
+    if any(automatic_candidate(node, now) for node in cached_nodes()):
+        auto_switch_node()
+
+
 def collector_loop() -> None:
+    try:
+        restore_cached_exit()
+    except Exception as exc:
+        print(f"[启动] 缓存出口复测失败，继续刷新目录：{type(exc).__name__}", flush=True)
     while True:
         delay = CHECK_INTERVAL_SECONDS
         try:
