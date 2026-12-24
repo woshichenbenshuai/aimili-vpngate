@@ -1869,12 +1869,7 @@ def finalize_probe_result(
         result["ippure_status"] = status
         # Browser checks run separately from routine health tests. Reuse a
         # result only for the same measured exit, never for a rotating IP.
-        lark = enrichment if "iplark_status" in enrichment else (
-            base if result["exit_ip"] == base.get("exit_ip") else {})
-        result.update({key: lark.get(key) for key in iplark.FIELDS})
-        result["iplark_status"] = iplark.status(lark, result["exit_ip"], now)
-        if result["iplark_status"] != "verified":
-            result.update(iplark_score=None, iplark_ip=None, iplark_checked_at=None)
+        result.update(iplark.node_fields(base, enrichment, result["exit_ip"], now))
         allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and node_transport(base) == "openvpn")
         apply_purity_score(result, allow_proxy_flag=allow_proxy)
         effective = {**base, **result}
@@ -3545,7 +3540,9 @@ def check_active_iplark(*, manual: bool = True) -> dict:
         node = next((n for n in nodes if n["id"] == checked_id and n.get("exit_ip") == ip), None)
         if node is None:
             return {"ok": False, "iplark_status": "mismatch"}
-        node.update({k: data.get(k) for k in iplark.FIELDS})
+        # Return this attempt's status to the caller even if the dashboard
+        # retains a still-valid measurement from an earlier successful check.
+        node.update(iplark.node_fields(node, data, ip, time.time()))
         write_json(NODES_FILE, nodes)
         set_state()
     return {"ok": status == "verified", **{k: v for k, v in data.items() if k != "iplark_ip"}}
@@ -3723,7 +3720,12 @@ def test_multiple_nodes(node_ids: list[str], *, manual_iplark: bool = False) -> 
     # A single batch per wave avoids hitting the IP provider's request limit.
     if measurements:
         vpn_utils.enrich_ip_info([info for info, _, _ in measurements.values()])
+        # One snapshot per wave. Reuse a verified score even when another
+        # profile with the same exit occupied the browser or sampling slot.
+        cache = vpn_utils.load_ip_cache() if IPLARK_ENABLED else {}
         for nid, (info, latency, resolved_meta) in measurements.items():
+            if cache and "iplark_status" not in info:
+                info.update(iplark.get_cached(info["ip"], cache=cache) or {})
             updates[nid] = ("已验证隧道出口", latency, info, resolved_meta)
 
     with lock:
@@ -6028,7 +6030,7 @@ function iplarkStatus(n) {
 function iplarkBadgeHtml(n) {
   const status = iplarkStatus(n);
   const label = status === "verified" ? `评分 ${n.iplark_score}` : iplarkLabels[status];
-  const parts = ["IPLark 独立评分，不参与自动切换"];
+  const parts = ["IPLark 评分 0–100 分，越高越好", "IPPure 风险分越低越好", "IPLark 评分不参与自动切换"];
   if (status !== "disabled" && status !== "unchecked" && Number.isFinite(n.iplark_checked_at) && n.iplark_checked_at > 0) {
     parts.push("查询于 " + new Date(n.iplark_checked_at * 1000).toLocaleString("zh-CN", {hour12: false}));
   }

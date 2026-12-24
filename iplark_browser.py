@@ -37,7 +37,8 @@ def _failure(exc: Exception) -> dict:
 
 
 def _score(text: str) -> int | float | None:
-    match = re.fullmatch(r"([0-9]{1,3}(?:\.[0-9]+)?)(?:\s*/\s*100)?", text.strip())
+    # The live result has two adjacent spans: "49 / 100" and "分数越高越好".
+    match = re.fullmatch(r"([0-9]{1,3}(?:\.[0-9]+)?)(?:\s*/\s*100(?:\s*分数越高越好)?)?", text.strip())
     if not match:
         return None
     number = Decimal(match[1])
@@ -62,13 +63,19 @@ _READ_DOM = r"""
     const ip = field.value;
     if (ip !== expected) return {status: 'mismatch'};
     const visible = el => el && el.getClientRects().length && getComputedStyle(el).visibility === 'visible';
+    const start = document.querySelector('#check-start');
     const score = document.querySelector('#result-score') || document.querySelector('#score');
     const value = visible(score) ? score.innerText.trim() : '';
     if (before == null) {
-        const start = document.querySelector('#check-start');
         if (!visible(start) || start.disabled) return false;
-    } else if (!value || value === before || /^(?:[-—–]+|…|\.{3}|检测中[.…。]*)$/.test(value)) {
-        return false;
+    } else {
+        if (start?.disabled || score?.getAttribute('aria-busy') === 'true') return false;
+        if (!value || value === before ||
+            /^(?:[-—–]+|…|\.{3}|(?:等待检测|检测中|加载中|loading|checking)[.…。]*)$/i.test(value))
+            return false;
+        const reported = document.querySelector('#result-ip');
+        if (visible(reported) && reported.innerText.trim() !== expected)
+            return {status: 'mismatch'};
     }
     return {ip, value};
 }

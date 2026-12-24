@@ -14,9 +14,11 @@ PROXY = "http://127.0.0.1:8090"
 
 class IPLarkBrowserTests(unittest.TestCase):
     def test_strict_score_formats(self):
-        for text, score in (("0 / 100", 0), ("82", 82), ("100/100", 100), (" 2.75 ", 2.75)):
+        for text, score in (("0 / 100", 0), ("82", 82), ("100/100", 100), (" 2.75 ", 2.75),
+                            ("49 / 100分数越高越好", 49), ("0 / 100\n分数越高越好", 0)):
             self.assertEqual(check._score(text), score)
-        for bad in ("", "—", "NaN", "101", "-1", "1e2", "98.7/10", "100.001", "1234", "82 / 100 / 100"):
+        for bad in ("", "—", "NaN", "101", "-1", "1e2", "98.7/10", "100.001", "1234", "82 / 100 / 100",
+                    "49 / 100分数越高越好 1", "49分数越高越好", "49 / 100 未完成", "101 / 100分数越高越好"):
             self.assertIsNone(check._score(bad), bad)
 
     def test_invalid_arguments_never_start_browser(self):
@@ -105,6 +107,33 @@ class IPLarkOfflinePageTests(unittest.TestCase):
                                        ("38.75 / 100", 38.75, "result-score")):
             result = self.fixture(f"setTimeout(() => score.textContent = '{value}', 30)", score_id=field)
             self.assertEqual(result, {"iplark_status": "verified", "iplark_ip": IP, "iplark_score": expected})
+
+    def test_waits_for_finished_two_span_score_and_enabled_button(self):
+        result = self.fixture("""
+            const button = document.querySelector('#check-start');
+            score.textContent = '等待检测';
+            setTimeout(() => {
+                button.disabled = true;
+                button.textContent = '检测中…';
+                score.textContent = '检测中…';
+            }, 200);
+            setTimeout(() => score.textContent = '0 / 100', 350);
+            setTimeout(() => {
+                score.innerHTML = '<span>49 / 100</span><span>分数越高越好</span>';
+                button.textContent = '重新检测';
+                button.disabled = false;
+            }, 550);
+        """)
+        self.assertEqual(result, {"iplark_status": "verified", "iplark_ip": IP, "iplark_score": 49})
+
+    def test_conflicting_result_ip_or_unfinished_check_is_never_scored(self):
+        self.assertEqual(self.fixture("""
+            score.textContent = '49 / 100';
+            score.insertAdjacentHTML('afterend', '<span id="result-ip">203.0.113.21</span>');
+        """), {"iplark_status": "mismatch"})
+        for js in ("score.textContent = '等待检测'",
+                   "score.ariaBusy = 'true'; score.textContent = '49 / 100'"):
+            self.assertEqual(self.fixture(js, wait=0.4), {"iplark_status": "timeout"})
 
     def test_only_readonly_current_exit_is_checked(self):
         for kwargs, expected in (({"ip": "203.0.113.21"}, "mismatch"), ({"readonly": ""}, "invalid")):

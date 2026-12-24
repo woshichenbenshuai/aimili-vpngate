@@ -16,9 +16,12 @@ class IPLarkDashboardTests(unittest.TestCase):
             for (const score of [0, 57.5, 100]) {
                 const badge = iplarkBadgeHtml({iplark_status: "verified", iplark_score: score,
                                                iplark_checked_at: 1710000000});
-                assert.ok(badge.includes("IPLark 评分 " + score));
+                assert.ok(badge.includes(">IPLark 评分 " + score + "</span>"));
                 assert.ok(badge.includes("查询于") && badge.includes("badge-cyan"));
-                assert.ok(!/风险|超限|越高|越低/.test(badge));
+                assert.ok(badge.includes('title="IPLark 评分 0–100 分，越高越好'));
+                assert.ok(badge.includes("IPPure 风险分越低越好"));
+                assert.ok(badge.includes("IPLark 评分不参与自动切换"));
+                assert.ok(!badge.includes("超限"));
             }
             for (const bad of [undefined, null, "", "0", true, false, Infinity, NaN, -1, 101]) {
                 assert.notEqual(iplarkStatus({iplark_status: "verified", iplark_score: bad}), "verified");

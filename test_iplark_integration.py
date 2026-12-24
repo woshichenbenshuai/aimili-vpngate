@@ -123,6 +123,37 @@ class IPLarkIntegrationTests(unittest.TestCase):
         self.assertTrue(m.node_ready(m.cached_nodes()[0]))
         self.assertEqual(m.get_state()["proxy_ippure_fraud_score"], 5)
 
+    def test_failed_refresh_reports_failure_without_renewing_or_losing_valid_score(self):
+        self.assertTrue(m.check_active_iplark()["ok"])
+        with patch.object(m.time, "time", return_value=NOW + 300):
+            for reason in ("timeout", "blocked", "unavailable", "rate_limited"):
+                self.query.return_value = {"iplark_status": reason}
+                self.assertEqual(m.check_active_iplark(), {"ok": False, "iplark_status": reason})
+                state = m.get_state()
+                self.assertEqual(state["proxy_iplark_score"], 0)
+                self.assertEqual(state["proxy_iplark_checked_at"], NOW)
+                self.assertEqual(iplark.get_cached(IP), GOOD)
+        with patch.object(m.time, "time", return_value=NOW + iplark.TTL_SECONDS):
+            self.assertFalse(m.check_active_iplark()["ok"])
+            self.assertIsNone(m.get_state()["proxy_iplark_score"])
+
+    def test_probe_uses_same_exit_cache_during_sample_interval(self):
+        self.assertTrue(m.check_active_iplark()["ok"])
+        other = dict(candidate(3), active=False)
+        m.write_json(m.NODES_FILE, [*m.cached_nodes(), other])
+        with patch.object(m, "iplark_next_sample", float("inf")), \
+             patch.object(m, "probe_node", return_value=(IP, 35)), \
+             patch.object(m.vpn_utils, "enrich_ip_info"):
+            node, = m.test_multiple_nodes([other["id"]])
+            self.assertEqual(node["iplark_score"], 0)
+            self.assertEqual(node["iplark_checked_at"], NOW)
+            self.query.assert_called_once()
+        info = dict(ip=IP, iplark_status="timeout")
+        previous = next(item for item in m.cached_nodes() if item["id"] == other["id"])
+        self.assertEqual(m.finalize_probe_result(previous, True, "", 35, info)["iplark_score"], 0)
+        for changed in (dict(info, ip=OTHER), dict(info, iplark_status="mismatch")):
+            self.assertIsNone(m.finalize_probe_result(previous, True, "", 35, changed)["iplark_score"])
+
     def test_startup_rechecks_a_fresh_candidate_before_slow_directory_fetch(self):
         node = dict(self.node, active=False)
         with patch.object(m, "active_node_running", return_value=False), \

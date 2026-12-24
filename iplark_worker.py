@@ -13,6 +13,7 @@ import socketserver
 import subprocess
 import sys
 import threading
+import time
 
 IPC = Path("/run/iplark")
 CONTROL = IPC / "worker" / "browser.sock"
@@ -21,21 +22,29 @@ CONTROL = IPC / "worker" / "browser.sock"
 class Relay(socketserver.BaseRequestHandler):
     """Bridge Chromium's private loopback proxy to the per-job Unix socket."""
 
+    def remaining(self) -> float:
+        seconds = self.server.deadline - time.monotonic()
+        if seconds <= 0:
+            raise TimeoutError
+        return seconds
+
     def handle(self):
         try:
             with socket.socket(socket.AF_UNIX) as peer:
-                peer.settimeout(10)
+                peer.settimeout(self.remaining())
                 peer.connect(self.server.path)
-                self.request.settimeout(10)
                 while True:
-                    ready, _, _ = select.select([peer, self.request], [], [], 15)
+                    ready, _, _ = select.select([peer, self.request], [], [], self.remaining())
                     if not ready:
                         return
                     for conn in ready:
+                        conn.settimeout(self.remaining())
                         data = conn.recv(65536)
                         if not data:
                             return
-                        (peer if conn is self.request else self.request).sendall(data)
+                        target = peer if conn is self.request else self.request
+                        target.settimeout(self.remaining())
+                        target.sendall(data)
         except OSError:
             return
 
@@ -43,13 +52,16 @@ class Relay(socketserver.BaseRequestHandler):
 def run_once():
     from iplark_browser import run_check
 
-    ip, name, seconds = sys.argv[1:]
+    ip, name, seconds_text = sys.argv[1:]
+    seconds = int(seconds_text)
     with socketserver.ThreadingTCPServer(("127.0.0.1", 0), Relay) as bridge:
         bridge.daemon_threads = True
         bridge.path = str(IPC / name)
+        # Late connections and ongoing transfers share the original job budget.
+        bridge.deadline = time.monotonic() + seconds
         threading.Thread(target=bridge.serve_forever, daemon=True).start()
         proxy = f"http://127.0.0.1:{bridge.server_address[1]}"
-        print(json.dumps(run_check(ip, proxy, int(seconds))))
+        print(json.dumps(run_check(ip, proxy, seconds)))
 
 
 def check(request):

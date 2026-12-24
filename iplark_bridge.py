@@ -17,6 +17,9 @@ import proxy_server
 
 IPC = Path("/run/iplark")
 CONTROL = IPC / "worker" / "browser.sock"
+# The public check page loads its connection check from these exact hosts.
+# All connections, including these dependencies, use the measured exit.
+CHECK_HOSTS = frozenset(("cap.gatix.link", "cap.gatix.si"))
 
 
 def dial(host: str, route: dict) -> socket.socket:
@@ -46,8 +49,9 @@ class Connect(socketserver.StreamRequestHandler):
         self.connection.settimeout(10)
         try:
             request = self.rfile.readline(1024)
-            match = re.fullmatch(rb"CONNECT ((?:[a-z0-9-]+\.)*iplark\.com):443 HTTP/1\.[01]\r\n", request)
-            if not match:
+            match = re.fullmatch(rb"CONNECT ([a-z0-9-]+(?:\.[a-z0-9-]+)*):443 HTTP/1\.[01]\r\n", request)
+            host = match[1].decode("ascii") if match else ""
+            if host != "iplark.com" and not host.endswith(".iplark.com") and host not in CHECK_HOSTS:
                 self.connection.sendall(b"HTTP/1.1 403 Forbidden\r\n\r\n")
                 return
             for _ in range(48):
@@ -55,7 +59,7 @@ class Connect(socketserver.StreamRequestHandler):
                     break
             else:
                 return
-            with dial(match[1].decode("ascii"), self.server.route) as peer:
+            with dial(host, self.server.route) as peer:
                 self.connection.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                 proxy_server.relay(self.connection, peer)
         except OSError:

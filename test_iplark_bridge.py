@@ -17,6 +17,9 @@ RELAY = "a" * 32 + ".sock"
 
 
 class ExitRouteTests(unittest.TestCase):
+    IPLARK_HOSTS = ("iplark.com", "www.iplark.com", "cdn-1.assets.iplark.com")
+    EXACT_HOSTS = ("cap.gatix.link", "cap.gatix.si")
+
     @staticmethod
     def request(line):
         conn = Mock()
@@ -26,18 +29,32 @@ class ExitRouteTests(unittest.TestCase):
         ))
         return conn.sendall.call_args.args[0]
 
-    def test_connect_only_relays_iplark_https(self):
+    def test_connect_relays_allowed_https_hosts_through_the_selected_exit(self):
+        for host in self.IPLARK_HOSTS + self.EXACT_HOSTS:
+            with self.subTest(host=host), patch.object(bridge, "dial") as dial, \
+                 patch.object(bridge.proxy_server, "relay") as relay:
+                self.assertIn(b"200", self.request(f"CONNECT {host}:443".encode()))
+                dial.assert_called_once_with(host, ROUTE)
+                relay.assert_called_once()
+
+    def test_connect_rejects_other_authorities_before_dialing(self):
+        denied = ["GET /", "CONNECT 127.0.0.1:443", "CONNECT other.example:443", "CONNECT notiplark.com:443",
+                  "CONNECT gatix.link:443", "CONNECT gatix.si:443", "CONNECT v.arkcap.net:443",
+                  "CONNECT aa.gatix.si:443", "CONNECT aa.gatix.link:443", "CONNECT www.google-analytics.com:443"]
+        for host in self.EXACT_HOSTS:
+            denied.extend((f"CONNECT sub.{host}:443", f"CONNECT not{host}:443"))
+        for host in self.IPLARK_HOSTS + self.EXACT_HOSTS:
+            denied.extend((
+                f"CONNECT {host}", f"CONNECT {host}:80", f"CONNECT {host}:8443",
+                f"CONNECT {host}.example:443",
+                f"CONNECT user:pass@{host}:443", f"CONNECT {host}@other.example:443",
+            ))
         with patch.object(bridge, "dial") as dial, patch.object(bridge.proxy_server, "relay") as relay:
-            for line in (b"GET /", b"CONNECT iplark.com:80", b"CONNECT other.example:443",
-                         b"CONNECT iplark.com.example:443", b"CONNECT notiplark.com:443",
-                         b"CONNECT 127.0.0.1:443"):
-                self.assertIn(b"403", self.request(line))
+            for line in denied:
+                with self.subTest(line=line):
+                    self.assertIn(b"403", self.request(line.encode()))
             dial.assert_not_called()
             relay.assert_not_called()
-            for host in ("iplark.com", "www.iplark.com"):
-                self.assertIn(b"200", self.request(f"CONNECT {host}:443".encode()))
-                dial.assert_called_with(host, ROUTE)
-            self.assertEqual(relay.call_count, 2)
 
     def test_missing_route_or_tunnel_dns_never_uses_host_resolver_or_socket(self):
         with patch.object(bridge.proxy_server, "resolve_dns_over_tun0") as resolve, \

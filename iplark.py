@@ -50,10 +50,22 @@ def result(ip: str, score: float, now: float) -> dict:
     return data if state == "verified" else {"iplark_status": state}
 
 
-def get_cached(ip: str) -> dict | None:
+def node_fields(previous: dict, check: dict, ip: str, now: float) -> dict:
+    """Keep the last valid same-exit measurement through a temporary outage."""
+    old = previous if previous.get("exit_ip") == ip else {}
+    chosen = check if "iplark_status" in check else old
+    state = status(chosen, ip, now)
+    if state in ("timeout", "blocked", "rate_limited", "unavailable") and status(old, ip, now) == "verified":
+        chosen, state = old, "verified"
+    if state == "verified":
+        return {key: chosen[key] for key in FIELDS}
+    return dict(iplark_status=state, iplark_score=None, iplark_ip=None, iplark_checked_at=None)
+
+
+def get_cached(ip: str, *, cache: dict | None = None) -> dict | None:
     if not _ipv4(ip):
         return None
-    row = vpn_utils.load_ip_cache().get(ip)
+    row = (cache if cache is not None else vpn_utils.load_ip_cache()).get(ip)
     if status(row, ip, time.time()) != "verified":
         return None
     return {key: row[key] for key in FIELDS}
