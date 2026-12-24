@@ -141,6 +141,7 @@ sudo apt-get update
 | GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 最近 24 小时有检查、至少一次成功、上游在线率至少 50% 的 SOCKS5 或 HTTPS 代理。全量拉取两页，指定地区时直接按国家代码查询 |
 | PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
 | FreshProxy | [Fresh Proxy List](https://github.com/vakhov/fresh-proxy-list) 标记为支持 SOCKS5 或 HTTPS 且最近成功时间距目录更新不超过 3 小时的条目 |
+| IPLocate | [IPLocate](https://github.com/iplocate/free-proxy-list) 仅在指定地区刷新时查询对应国家的 SOCKS5 和 HTTPS 条目，跳过无地区信息的全量列表 |
 
 公开节点的可用性会变化，出口评分不能证明运营者可信。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
 
@@ -158,7 +159,7 @@ sudo apt-get update
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
 | `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用两个 VPNGate CSV 快照，每份独立应用 `MAX_SCAN_ROWS` |
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
-| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
+| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
@@ -189,7 +190,7 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 
 1. ⚡ **Auto-Collection & Multi-Threaded Probing**:
    * Fetches PublicVPNList, VPNGate, VPNGatePool and AutoOVPN. Two additional VPNGate snapshots (AbolDev and Douyuyin) must match known official profile templates. Disable both with `VPNGATE_SNAPSHOTS_ENABLED=0`.
-   * Adds GeoNode, PublicVPNList's separate proxy export and Fresh Proxy List to Monosans and ProxyScrape. Set `EXTRA_PROXY_SOURCES` to a comma-separated subset of `GeoNode,PVLProxy,FreshProxy` or leave it empty to disable all three. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. Only locally verified exits count toward coverage.
+   * Adds GeoNode, PublicVPNList's separate proxy export and Fresh Proxy List to Monosans and ProxyScrape. Country refreshes also use IPLocate. Set `EXTRA_PROXY_SOURCES` to a comma-separated subset of `GeoNode,PVLProxy,FreshProxy,IPLocate` or leave it empty to disable all four. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. Only locally verified exits count toward coverage.
    * Prioritizes regions with fewer verified exits and rotates sources such as Monosans, ProxyScrape, AutoOVPN, VPNGate, VPNGatePool, and IPSpeed.
    * PublicVPNList and VPNGatePool profiles are downloaded lazily with SHA-256 verification when a node is tested or connected, while metadata is refreshed in bulk.
    * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.

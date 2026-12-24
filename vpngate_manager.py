@@ -121,7 +121,7 @@ VPNGATE_SNAPSHOTS_ENABLED = os.environ.get("VPNGATE_SNAPSHOTS_ENABLED", "1").str
     "0", "false", "no", "off",
 }
 EXTRA_PROXY_SOURCES = tuple(
-    s.strip().casefold() for s in os.environ.get("EXTRA_PROXY_SOURCES", "GeoNode,PVLProxy,FreshProxy").split(",")
+    s.strip().casefold() for s in os.environ.get("EXTRA_PROXY_SOURCES", "GeoNode,PVLProxy,FreshProxy,IPLocate").split(",")
     if s.strip()
 )
 EXTRA_PROXY_LIMIT = int(os.environ.get("EXTRA_PROXY_LIMIT", "400"))
@@ -200,7 +200,7 @@ SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly",
+        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate",
     ).split(",")
     if item.strip()
 )
@@ -1152,7 +1152,7 @@ def proxy_entry_to_node(
     cname = str(country_name or "").strip()
     country_zh = country_display_name(cname) or country_display_name(cc) or cname or cc
     prefix = {"monosans": "MS", "proxyscrape": "PS", "proxifly": "PF",
-              "geonode": "GN", "pvlproxy": "PVP", "freshproxy": "FP"}.get(source, "PRX")
+              "geonode": "GN", "pvlproxy": "PVP", "freshproxy": "FP", "iplocate": "IPL"}.get(source, "PRX")
     node_id = safe_name("_".join([prefix, cc or "XX", host, str(port), normalized_scheme]))
     now = time.time()
     return {
@@ -2365,6 +2365,11 @@ def _fetch_extra_rows(source: str, country_code: str, page: int) -> list:
         return node_feeds.public_rows(fetch_json_url(url, timeout=12, max_bytes=2 * 1024 * 1024), "data")
     if source == "FreshProxy":
         return node_feeds.public_rows(fetch_json_url(node_feeds.FRESH_PROXY, timeout=12, max_bytes=4 * 1024 * 1024))
+    if source == "IPLocate":
+        if country_code not in vpn_utils.COUNTRY_CODES:
+            return []
+        url = node_feeds.IPLOCATE.format(country=country_code)
+        return node_feeds.iplocate_rows(fetch_bytes_url(url, timeout=12, max_bytes=512 * 1024), country_code)
     raise ValueError("Unknown directory")
 
 
@@ -2415,11 +2420,13 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
     sources = list(node_feeds.SNAPSHOTS) if VPNGATE_SNAPSHOTS_ENABLED else []
     if PROXY_POOL_ENABLED:
         sources.extend(s for s in node_feeds.PROXY_PARSERS if s.casefold() in EXTRA_PROXY_SOURCES)
-    if not sources:
-        return [], {}
     code = ""
     if country_filter:
         code = next((cc for cc in vpn_utils.COUNTRY_CODES if country_matches(country_filter, cc)), "")
+    if not code and "IPLocate" in sources:
+        sources.remove("IPLocate")
+    if not sources:
+        return [], {}
     groups = defaultdict(list)
     rejected = Counter()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:

@@ -127,6 +127,22 @@ class DirectoryTests(unittest.TestCase):
                                     "FreshProxy_unsupported_protocol": 1})
         self.assertEqual(len(m.select_nodes_for_probe(nodes, 10)), 1)
 
+    def test_iplocate_only_fetches_known_country_and_rejects_credentials(self):
+        data = (b"socks5://41.90.1.70:1080\nhttps://41.90.1.71:443\n"
+                b"socks5://name:pass@41.90.1.72:1080\nhttp://41.90.1.73:80\n"
+                b"socks5://127.0.0.1:80\nsocks5://41.90.1.74:443/path\n")
+        with patch.object(m, "EXTRA_PROXY_SOURCES", ("iplocate",)), \
+             patch.object(m, "fetch_bytes_url", return_value=data) as fetch:
+            self.assertEqual(m.fetch_extra_candidates({}, set()), ([], {}))
+            self.assertEqual(m.fetch_extra_candidates({}, set(), "../proxy"), ([], {}))
+            fetch.assert_not_called()
+            nodes, rejected = m.fetch_extra_candidates({}, set(), "肯尼亚")
+        fetch.assert_called_once()
+        self.assertIn("/countries/KE/proxies.txt", fetch.call_args.args[0])
+        self.assertEqual([n["proto"] for n in nodes], ["socks5", "http"])
+        self.assertTrue(all(n["country"] == "肯尼亚" and not m.node_ready(n) for n in nodes))
+        self.assertEqual(rejected, {"IPLocate_invalid_record": 1})
+
     def test_pool_switch_respected_and_no_downloads_when_disabled(self):
         with patch.object(m, "PROXY_POOL_ENABLED", False), patch.object(m, "_fetch_extra_rows") as fetch:
             self.assertEqual(m.fetch_extra_candidates({}, set()), ([], {}))

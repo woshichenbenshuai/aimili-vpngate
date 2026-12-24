@@ -743,7 +743,7 @@ class MultiSourceTests(unittest.TestCase):
             "PROXYSCRAPE_URL": manager.PROXYSCRAPE_URL,
             "PROXYSCRAPE_LIMIT": str(manager.PROXYSCRAPE_LIMIT),
             "VPNGATE_SNAPSHOTS_ENABLED": str(int(manager.VPNGATE_SNAPSHOTS_ENABLED)),
-            "EXTRA_PROXY_SOURCES": "GeoNode,PVLProxy,FreshProxy",
+            "EXTRA_PROXY_SOURCES": "GeoNode,PVLProxy,FreshProxy,IPLocate",
             "EXTRA_PROXY_LIMIT": str(manager.EXTRA_PROXY_LIMIT),
             "PROXIFLY_ENABLED": "0",
             "PROXIFLY_SOCKS5_URL": manager.PROXIFLY_SOCKS5_URL,

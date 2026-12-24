@@ -15,6 +15,7 @@ SNAPSHOTS = {
 }
 GEONODE = "https://proxylist.geonode.com/api/proxy-list"
 FRESH_PROXY = "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/proxylist.json"
+IPLOCATE = "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/countries/{country}/proxies.txt"
 PVL_PROXY = "https://publicvpnlist.com/proxies/export.php?format=json"
 
 # SHA-256 of the public VPNGate API's TCP and UDP profiles, with comments,
@@ -106,7 +107,22 @@ def pvl_proxy(row: dict, now: float) -> Proxy:
                  fresh=latest)
 
 
-PROXY_PARSERS = {"GeoNode": geonode, "FreshProxy": fresh_proxy, "PVLProxy": pvl_proxy}
+def iplocate_rows(raw: bytes, code: str) -> list[dict]:
+    # Per-country files are the only ones with a known region. Do not ingest
+    # credentials, URLs with paths, plain HTTP listings or SOCKS4 endpoints.
+    rows = []
+    for line in raw.decode("utf-8-sig").splitlines():
+        match = re.fullmatch(r"(socks5|https)://([0-9.]+):([0-9]{1,5})", line.strip())
+        if match:
+            rows.append(dict(scheme=match[1], ip=match[2], port=match[3], country=code))
+    return rows
+
+
+def iplocate(row: dict, now: float) -> Proxy:
+    return Proxy(row["scheme"], row["country"], 0, fresh=False)
+
+
+PROXY_PARSERS = {"GeoNode": geonode, "FreshProxy": fresh_proxy, "PVLProxy": pvl_proxy, "IPLocate": iplocate}
 
 
 def public_rows(data: Any, key: str = "") -> list:
