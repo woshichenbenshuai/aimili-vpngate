@@ -743,7 +743,7 @@ class MultiSourceTests(unittest.TestCase):
             "PROXYSCRAPE_URL": manager.PROXYSCRAPE_URL,
             "PROXYSCRAPE_LIMIT": str(manager.PROXYSCRAPE_LIMIT),
             "VPNGATE_SNAPSHOTS_ENABLED": str(int(manager.VPNGATE_SNAPSHOTS_ENABLED)),
-            "EXTRA_PROXY_SOURCES": "GeoNode,PVLProxy,FreshProxy,IPLocate",
+            "EXTRA_PROXY_SOURCES": "GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint",
             "EXTRA_PROXY_LIMIT": str(manager.EXTRA_PROXY_LIMIT),
             "PROXIFLY_ENABLED": "0",
             "PROXIFLY_SOCKS5_URL": manager.PROXIFLY_SOCKS5_URL,
@@ -775,9 +775,11 @@ class MultiSourceTests(unittest.TestCase):
         self.assertIn("node_feeds.py", dockerfile)
         self.assertEqual(tuple(k.lower() for k in expected_pairs["EXTRA_PROXY_SOURCES"].split(",")),
                          manager.EXTRA_PROXY_SOURCES)
-        for token in ("Monosans", "ProxyScrape", "VPNGatePool", "GeoNode", "VPNGate-AbolDev", "VPNGate-Douyuyin"):
-            self.assertIn(token, dockerfile)
-            self.assertIn(token, compose)
+        for token in (*manager.node_feeds.SNAPSHOTS, *manager.node_feeds.PROXY_PARSERS):
+            self.assertIn(token.casefold(), manager.SOURCE_PROBE_ORDER)
+        for config in (dockerfile, compose):
+            order = next(line for line in config.splitlines() if "SOURCE_PROBE_ORDER" in line)
+            self.assertIn(",".join(manager.SOURCE_PROBE_ORDER), order.casefold())
 
     def test_vpngate_pool_only_verified_drops_failed_and_stale_unknown_nodes(self):
         commit, e_ver, _, _ = self._pool_fixture(ip="198.51.100.10", country_code="DE", country_name="Germany", vpn_status="verified", present=False)

@@ -133,15 +133,23 @@ sudo apt-get update
 
 调度优先补齐缺少出口的地区，轮换来源，单轮同一主机只测一个端口。OpenVPN 节点走 `tun0` 策略路由，SOCKS5/HTTP 节点由本地网关直链上游转发。上游断线时网关关闭连接。OpenVPN 配置保存在 `vpngate_data/configs/`，PublicVPNList 与 VPNGatePool 在检测或连接时按需下载并校验 SHA-256。
 
-除 PublicVPNList 的 OpenVPN 目录、VPNGate 主站及官方镜像、VPNGatePool、AutoOVPN、Monosans 和 ProxyScrape 外，默认还读取以下目录。管理页可按来源筛选。所有目录只提供候选，跨来源按地址、端口和协议去重。最终统计使用本机实测的独立出口 IP 和出口地区。
+除 PublicVPNList 的 OpenVPN 目录、VPNGate 主站及官方镜像、VPNGatePool、AutoOVPN、Monosans 和 ProxyScrape 外，默认还读取以下目录。管理页可按来源筛选。目录数据经过过滤、规范化，再按地址、端口和协议跨来源去重。最终统计只计入本机实测的独立纯净出口 IP 和出口地区。
+
+VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方模板的配置。官方模板变更时需重新审核。除 IPLocate 外，下列目录均参与全局和指定地区刷新。
 
 | 管理页来源 | 目录和接入条件 |
 | --- | --- |
-| VPNGate-AbolDev、VPNGate-Douyuyin | [AbolDev](https://github.com/AbolDev/vpngate-mirror) 和 [douyuyin123-bit](https://github.com/douyuyin123-bit/vpngate-us-mirror) 发布的两份 VPNGate 快照。只接受单一公网 IPv4、地址匹配且与已核验官方配置模板一致的记录。官方模板变更时需重新审核 |
+| VPNGate-AbolDev、VPNGate-Douyuyin | [AbolDev](https://github.com/AbolDev/vpngate-mirror) 和 [douyuyin123-bit](https://github.com/douyuyin123-bit/vpngate-us-mirror) 的 VPNGate CSV 快照 |
+| VPNGate-LuckyLukam、VPNGate-Sinspired | [luckylukam](https://github.com/luckylukam/vpngate_servers) 和 [sinspired](https://github.com/sinspired/VpngateAPI) 的 VPNGate CSV 快照 |
+| VPNGate-Grank | [grank473](https://github.com/grank473/vpngate-snapshots) 的 Linux、Windows、macOS 快照合为一个来源。每份首行的来源和行数必须匹配，`epoch` 必须在最近 24 小时内 |
 | GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 最近 24 小时有检查、至少一次成功、上游在线率至少 50% 的 SOCKS5 或 HTTPS 代理。全量拉取两页，指定地区时直接按国家代码查询 |
 | PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
 | FreshProxy | [Fresh Proxy List](https://github.com/vakhov/fresh-proxy-list) 标记为支持 SOCKS5 或 HTTPS 且最近成功时间距目录更新不超过 3 小时的条目 |
 | IPLocate | [IPLocate](https://github.com/iplocate/free-proxy-list) 仅在指定地区刷新时查询对应国家的 SOCKS5 和 HTTPS 条目，跳过无地区信息的全量列表 |
+| Litport | [Litport](https://github.com/litportnet/free-proxy-list) 近 3 小时检查过的 HTTP 或 SOCKS5 代理，要求 `https=true`、24 小时在线率 ≥ 50%、至少 2 次检查、共享出口数 ≤ 2 |
+| ProxyHealth | [ProxyHealth](https://github.com/xyzs996/free-proxy-health-list) 近 3 小时的直接检测记录，要求支持 HTTPS、住宅或无线网络、连续成功至少 2 次且 `threat=none` |
+| HProxy | [HProxy](https://github.com/hproxy-com/free-proxy-list/blob/main/live.json) 目录近 24 小时须有状态变化记录。仅保留在线的 SOCKS5 或 HTTPS 代理，要求 24 小时在线率 ≥ 60%、至少 5 次检查 |
+| Proxmint | [Proxmint](https://proxmint.com/free-proxies) 近 3 小时的快照，仅保留在线率 ≥ 50% 的 SOCKS5 代理。见下方[数据署名](#proxy-data-attribution) |
 
 公开节点的可用性会变化，出口评分不能证明运营者可信。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
 
@@ -157,9 +165,9 @@ sudo apt-get update
 | `VPNGATE_MIRRORS_ENABLED` / `VPNGATE_MIRROR_LIMIT` | 1 / 4 | 是否从 VPNGate 官方镜像列表并发补采及最多请求的镜像数 |
 | `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | 启用 `vpngate-list-mirror` 滚动池；默认仅保留已验证/可达/当前在线节点，避免离线历史节点浪费探测预算 |
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
-| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用两个 VPNGate CSV 快照，每份独立应用 `MAX_SCAN_ROWS` |
+| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 5 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
-| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
+| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
@@ -189,8 +197,8 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 ### ✨ Key Features
 
 1. ⚡ **Auto-Collection & Multi-Threaded Probing**:
-   * Fetches PublicVPNList, VPNGate, VPNGatePool and AutoOVPN. Two additional VPNGate snapshots (AbolDev and Douyuyin) must match known official profile templates. Disable both with `VPNGATE_SNAPSHOTS_ENABLED=0`.
-   * Adds GeoNode, PublicVPNList's separate proxy export and Fresh Proxy List to Monosans and ProxyScrape. Country refreshes also use IPLocate. Set `EXTRA_PROXY_SOURCES` to a comma-separated subset of `GeoNode,PVLProxy,FreshProxy,IPLocate` or leave it empty to disable all four. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. Only locally verified exits count toward coverage.
+   * Fetches PublicVPNList, VPNGate, VPNGatePool and AutoOVPN. Five additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired and Grank) must match known official profile templates. Grank combines Linux, Windows and macOS snapshots. Each header must match the source and row count and report an `epoch` within 24 hours. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all five.
+   * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint`. Use a comma-separated subset or leave it empty to disable all eight. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. IPLocate runs only on country refreshes. Only locally verified exits count toward coverage.
    * Prioritizes regions with fewer verified exits and rotates sources such as Monosans, ProxyScrape, AutoOVPN, VPNGate, VPNGatePool, and IPSpeed.
    * PublicVPNList and VPNGatePool profiles are downloaded lazily with SHA-256 verification when a node is tested or connected, while metadata is refreshed in bulk.
    * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.
@@ -213,6 +221,21 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * Provides quick statuses, starts/stops the daemon, resets passwords, and changes bind hosts.
 
 ---
+
+### Additional proxy filters
+
+These four directories participate in both global and country refreshes.
+
+| Directory | Candidate requirements |
+| --- | --- |
+| Litport | HTTP or SOCKS5, `https=true`, checked within 3 hours, ≥ 50% uptime over 24 hours, ≥ 2 checks and a shared exit count ≤ 2 |
+| ProxyHealth | Direct checks within 3 hours, HTTPS support, residential or wireless network, ≥ 2 consecutive successes and `threat=none` |
+| HProxy | The feed must show a status change within 24 hours. Only online SOCKS5 or HTTPS entries with ≥ 60% uptime over 24 hours and ≥ 5 checks qualify |
+| Proxmint | SOCKS5 entries with ≥ 50% uptime from a snapshot no older than 3 hours |
+
+### Proxy data attribution
+
+Proxy data from [Proxmint's Free Proxy List](https://proxmint.com/free-proxies) ([source](https://github.com/proxmint/free-proxy-list)), licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). AimiliVPN filters, normalizes and deduplicates the data.
 
 ### 🚀 Quick Start
 

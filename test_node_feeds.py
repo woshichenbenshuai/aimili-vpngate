@@ -60,7 +60,47 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual(rejected["GeoNode_duplicate"], 1)
         self.assertEqual(rejected["GeoNode_invalid_record"], 2)
         for name in feeds.SNAPSHOTS:
-            self.assertEqual(rejected[name + "_fetch_error"], 1)
+            self.assertEqual(rejected[name + "_fetch_error"], 3 if name == "VPNGate-Grank" else 1)
+
+    def test_grank_validates_each_header_before_applying_scan_cap(self):
+        now = int(time.time())
+        data = ("*vpn_servers\r\n#IP,OpenVPN_ConfigData_Base64\r\n"
+                "41.90.1.70,abc\r\n41.90.1.71,def\r\n*\r\n")
+        def download(platform, stamp=now, count=2):
+            return (f"# snapshot epoch={stamp} source=github-{platform} rows={count}\n" + data).encode()
+
+        for page, platform in enumerate(("linux", "windows", "macos"), 1):
+            with patch.object(m, "fetch_bytes_url", return_value=download(platform)) as fetch, \
+                 patch.object(m, "MAX_SCAN_ROWS", 1):
+                rows = m._fetch_extra_rows("VPNGate-Grank", "", page)
+                self.assertIn(f"/snap-{platform}/servers.csv", fetch.call_args.args[0])
+                self.assertEqual([r["IP"] for r in rows], ["41.90.1.70"])
+        for raw in (download("windows"), download("linux", now - 86401), download("linux", now + 900),
+                    download("linux", count=3), data.encode()):
+            with patch.object(m, "fetch_bytes_url", return_value=raw), self.assertRaises(ValueError):
+                m._fetch_extra_rows("VPNGate-Grank", "", 1)
+
+    def test_grank_pages_share_one_source_and_reject_unsafe_profiles(self):
+        profile = "client\nproto tcp\nremote 41.90.1.70 443\n"
+        def fetch(url, **kwargs):
+            if "snap-windows" in url:
+                raise TimeoutError()
+            platform = "linux" if "snap-linux" in url else "macos"
+            rows = [base64.b64encode(text.encode()).decode() for text in (profile, profile + "up script\n")]
+            return (f"# snapshot epoch={int(time.time())} source=github-{platform} rows=2\n"
+                    "*vpn_servers\n#IP,CountryShort,OpenVPN_ConfigData_Base64\n"
+                    + "".join(f"41.90.1.70,KE,{row}\n" for row in rows)).encode()
+
+        name = "VPNGate-Grank"
+        signature = hashlib.sha256(b"client\nproto tcp\nremote").hexdigest()
+        with patch.object(feeds, "SNAPSHOTS", {name: feeds.SNAPSHOTS[name]}), \
+             patch.object(feeds, "VPNGATE_TEMPLATES", {signature}), \
+             patch.multiple(m, PROXY_POOL_ENABLED=False, VPNGATE_SNAPSHOTS_ENABLED=True,
+                            fetch_bytes_url=Mock(side_effect=fetch)):
+            nodes, rejected = m.fetch_extra_candidates({}, set(), "KE")
+        self.assertEqual([m.node_source_name(n) for n in nodes], [name])
+        self.assertFalse(m.node_ready(nodes[0]))
+        self.assertEqual(rejected, {name+"_fetch_error": 1, name+"_unsafe_profile": 2, name+"_duplicate": 1})
 
     def test_geonode_targeted_query_and_local_filter(self):
         with patch.object(m, "fetch_json_url", return_value={
@@ -159,3 +199,75 @@ class DirectoryTests(unittest.TestCase):
             nodes = m.fetch_candidates("KE")
         self.assertEqual([n["upstream_source"] for n in nodes], ["GeoNode"])
         self.assertEqual(m.pool_stats(nodes)["valid_nodes"], 0)
+
+    @staticmethod
+    def _utc(hours_ago=0):
+        return time.strftime("%Y-%m-%dT%H:%M:%S.000Z", time.gmtime(time.time() - hours_ago * 3600))
+
+    def _directory(self, source, data, seen=None):
+        with patch.object(m, "EXTRA_PROXY_SOURCES", (source.casefold(),)), \
+             patch.object(m, "fetch_json_url", return_value=data) as fetch:
+            nodes, _ = m.fetch_extra_candidates({}, set() if seen is None else seen)
+        fetch.assert_called()
+        for n in nodes:
+            self.assertEqual(n["upstream_source"], source)
+            self.assertFalse(n.get("exit_ip"))
+            self.assertFalse(m.node_ready(n))
+        self.assertEqual(m.pool_stats(nodes)["valid_nodes"], 0)
+        return nodes
+
+    def test_litport_requires_recent_https_and_limits_shared_exits(self):
+        row = dict(ip="41.90.1.70", port=1080, country="ke", protocol="socks5",
+                   https=True, last_checked=self._utc(2), uptime_24h=50, checks_7d=2,
+                   exit_shared=2, exit_ip="8.8.8.8", asn_org="Local ISP", latency_ms=57)
+        bad = [dict(https="true"), dict(https=False), dict(protocol="socks4"),
+               dict(last_checked=self._utc(4)), dict(last_checked="invalid"),
+               dict(uptime_24h=49), dict(checks_7d=1), dict(exit_shared=3),
+               dict(asn_org="Amazon AWS")]
+        rows = [row, row, dict(row, protocol="http", port=3128)]
+        rows.extend(dict(row, port=port, **change) for port, change in enumerate(bad, 2000))
+        nodes = self._directory("Litport", rows)
+        self.assertCountEqual([(n["country"], n["proto"], n["ping"]) for n in nodes],
+                              [("肯尼亚", "socks5", 57), ("肯尼亚", "http", 57)])
+
+    def test_hproxy_fresh_directory_keeps_long_running_servers(self):
+        recent = dict(ip="41.90.1.70", port=1080, protocols=["socks5"], country="KE",
+                      alive=True, checks=5, uptime_24h=60, status_since=self._utc(20),
+                      latency_ms=83)
+        stable = dict(recent, ip="179.6.1.80", country="PE", protocols=["https"],
+                      status_since=self._utc(24 * 30))
+        self.assertFalse(self._directory("HProxy", [stable, dict(recent, status_since=self._utc(25))]))
+        rows = [stable, recent, dict(recent, port=1081, alive=1), dict(recent, port=1082, alive=False),
+                dict(recent, port=1083, checks=4), dict(recent, port=1084, uptime_24h=59),
+                dict(recent, port=1085, protocols=["socks4", "http"])]
+        nodes = self._directory("HProxy", rows)
+        self.assertCountEqual([(n["country"], n["proto"]) for n in nodes],
+                              [("肯尼亚", "socks5"), ("秘鲁", "http")])
+
+    def test_proxmint_requires_current_snapshot_and_deduplicates_existing_hosts(self):
+        row = dict(ip="41.90.1.70", port=1080, protocol="socks5", country="ke",
+                   uptimePct=50, latencyMs=89)
+        data = dict(updatedAt=self._utc(4), proxies=[row])
+        self.assertFalse(self._directory("Proxmint", data))
+        rows = [row, dict(row, port=1081), dict(row, port=1082, uptimePct=49),
+                dict(row, port=1083, protocol="http"), dict(row, port=1084, protocol="https"),
+                dict(row, port=1085, protocol="socks4")]
+        seen = {"41.90.1.70|1080|socks5"}
+        nodes = self._directory("Proxmint", dict(updatedAt=self._utc(2), proxies=rows), seen)
+        self.assertEqual([(n["remote_port"], n["ping"]) for n in nodes], [(1081, 89)])
+        self.assertIn("41.90.1.70|1081|socks5", seen)
+
+    def test_proxyhealth_requires_matching_probe_and_low_risk_network(self):
+        row = dict(host="41.90.1.70", port=1080, protocol="socks5", country="KE",
+                   checkType="socks5_probe", supportsHttps=True, networkType="residential",
+                   threat="none", consecutiveSuccesses=2, lastChecked=self._utc(2),
+                   latencyMs=64, asnOrg="Local ISP", exit_ip="8.8.8.8")
+        bad = [dict(checkType="http_probe"), dict(supportsHttps=1), dict(supportsHttps=False),
+               dict(threat="unknown"), dict(networkType="hosting"), dict(consecutiveSuccesses=1),
+               dict(lastChecked=self._utc(4)), dict(asnOrg="Amazon AWS"), dict(host="127.0.0.1")]
+        rows = [row, dict(row, port=443, protocol="https", checkType="https_connect_probe"),
+                dict(row, port=3128, protocol="http", checkType="http_probe", networkType="wireless")]
+        rows.extend(dict(row, port=port, **change) for port, change in enumerate(bad, 2000))
+        nodes = self._directory("ProxyHealth", rows)
+        self.assertCountEqual([(n["remote_port"], n["proto"]) for n in nodes],
+                              [(1080, "socks5"), (443, "http"), (3128, "http")])

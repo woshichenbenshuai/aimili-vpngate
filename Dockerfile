@@ -34,7 +34,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROXYSCRAPE_URL=https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json \
     PROXYSCRAPE_LIMIT=400 \
     VPNGATE_SNAPSHOTS_ENABLED=1 \
-    EXTRA_PROXY_SOURCES=GeoNode,PVLProxy,FreshProxy,IPLocate \
+    EXTRA_PROXY_SOURCES=GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint \
     EXTRA_PROXY_LIMIT=400 \
     PROXIFLY_ENABLED=0 \
     PROXIFLY_SOCKS5_URL=https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.json \
@@ -67,7 +67,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_DEGRADE_MAX_SUCCESS_RATE=0.25 \
     PROXY_DEGRADE_SLOW_MS=3500 \
     PROBE_RECHECK_INTERVAL_SECONDS=21600 \
-    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate \
+    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank \
     MAX_NODE_SESSIONS=30 \
     MAX_NODE_PING=350 \
     MIN_NODE_SPEED=1000000 \

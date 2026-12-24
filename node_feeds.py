@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from datetime import datetime
 import hashlib
 import re
 import time
@@ -12,6 +13,16 @@ import urllib.parse
 SNAPSHOTS = {
     "VPNGate-AbolDev": "https://raw.githubusercontent.com/AbolDev/vpngate-mirror/main/vpngate.csv",
     "VPNGate-Douyuyin": "https://raw.githubusercontent.com/douyuyin123-bit/vpngate-us-mirror/main/vpngate-us.csv",
+    "VPNGate-LuckyLukam": "https://raw.githubusercontent.com/luckylukam/vpngate_servers/main/data/vpngate-all.csv",
+    "VPNGate-Sinspired": "https://raw.githubusercontent.com/sinspired/VpngateAPI/main/servers.csv",
+    "VPNGate-Grank": "https://raw.githubusercontent.com/grank473/vpngate-snapshots/snap-{platform}/servers.csv",
+}
+GRANK_PLATFORMS = ("linux", "windows", "macos")
+JSON_DIRECTORIES = {
+    "Litport": ("https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/all.json", 6),
+    "ProxyHealth": ("https://raw.githubusercontent.com/xyzs996/free-proxy-health-list/main/proxies/all/data.json", 16),
+    "HProxy": ("https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/live.json", 6),
+    "Proxmint": ("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json", 2),
 }
 GEONODE = "https://proxylist.geonode.com/api/proxy-list"
 FRESH_PROXY = "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/proxylist.json"
@@ -62,6 +73,24 @@ class Proxy:
 
 def _recent(when: Any, now: float, hours: int) -> bool:
     return -300 <= now - int(when or 0) <= hours * 3600
+
+
+def _recent_iso(value: Any, now: float, hours: int) -> bool:
+    if not isinstance(value, str):
+        return False
+    try:
+        stamp = datetime.fromisoformat(value[:-1] + "+00:00" if value.endswith("Z") else value)
+        return stamp.tzinfo is not None and _recent(stamp.timestamp(), now, hours)
+    except (ValueError, OverflowError, OSError):
+        return False
+
+
+def grank_csv(text: str, platform: str, now: float) -> tuple[str, int]:
+    header, _, csv_text = text.partition("\n")
+    match = re.fullmatch(r"# snapshot epoch=([0-9]{10}) source=github-([a-z]+) rows=([0-9]{1,5})", header.strip())
+    if not match or match[2] != platform or not _recent(match[1], now, 24):
+        raise ValueError("Invalid or stale VPNGate-Grank snapshot")
+    return csv_text, int(match[3])
 
 
 def geonode(row: dict, now: float) -> Proxy:
@@ -122,13 +151,85 @@ def iplocate(row: dict, now: float) -> Proxy:
     return Proxy(row["scheme"], row["country"], 0, fresh=False)
 
 
-PROXY_PARSERS = {"GeoNode": geonode, "FreshProxy": fresh_proxy, "PVLProxy": pvl_proxy, "IPLocate": iplocate}
+def litport(row: dict, now: float) -> Proxy:
+    protocol = row.get("protocol")
+    if protocol not in ("http", "socks5") or row.get("https") is not True:
+        raise ValueError("unsupported_protocol")
+    if not _recent_iso(row.get("last_checked"), now, 3):
+        raise ValueError("stale")
+    if not 50 <= float(row.get("uptime_24h", 0)) <= 100 or int(row.get("checks_7d", 0)) < 2:
+        raise ValueError("low_uptime")
+    if not 0 <= int(row["exit_shared"]) <= 2:
+        raise ValueError("shared_exit")
+    return Proxy(protocol, row.get("country"), int(row.get("latency_ms") or 0),
+                 str(row.get("asn_org") or ""), str(row.get("asn") or ""))
+
+
+def proxy_health(row: dict, now: float) -> Proxy:
+    protocol = row.get("protocol")
+    checks = {"https": "https_connect_probe", "socks5": "socks5_probe", "http": "http_probe"}
+    if (protocol not in checks or row.get("checkType") != checks[protocol]
+            or row.get("supportsHttps") is not True):
+        raise ValueError("unsupported_protocol")
+    if not _recent_iso(row.get("lastChecked"), now, 3):
+        raise ValueError("stale")
+    if row.get("threat") != "none" or row.get("networkType") not in ("residential", "wireless"):
+        raise ValueError("network_risk")
+    if int(row.get("consecutiveSuccesses", 0)) < 2:
+        raise ValueError("low_uptime")
+    return Proxy(protocol, row.get("country"), int(row.get("latencyMs") or 0),
+                 str(row.get("asnOrg") or ""), str(row.get("asn") or ""))
+
+
+def hproxy(row: dict, now: float) -> Proxy:
+    protocols = row.get("protocols")
+    if not isinstance(protocols, list) or not ("socks5" in protocols or "https" in protocols):
+        raise ValueError("unsupported_protocol")
+    if row.get("alive") is not True:
+        raise ValueError("offline")
+    if not 60 <= float(row.get("uptime_24h", 0)) <= 100 or int(row.get("checks", 0)) < 5:
+        raise ValueError("low_uptime")
+    return Proxy("socks5" if "socks5" in protocols else "http", row.get("country"),
+                 int(row.get("latency_ms") or 0), fresh=False)
+
+
+def proxmint(row: dict, now: float) -> Proxy:
+    if row.get("protocol") != "socks5":
+        raise ValueError("unsupported_protocol")
+    if not 50 <= float(row.get("uptimePct", 0)) <= 100:
+        raise ValueError("low_uptime")
+    return Proxy("socks5", row.get("country"), int(row.get("latencyMs") or 0), fresh=False)
+
+
+PROXY_PARSERS = {
+    "GeoNode": geonode, "FreshProxy": fresh_proxy, "PVLProxy": pvl_proxy, "IPLocate": iplocate,
+    "Litport": litport, "ProxyHealth": proxy_health, "HProxy": hproxy, "Proxmint": proxmint,
+}
 
 
 def public_rows(data: Any, key: str = "") -> list:
     rows = data.get(key) if key and isinstance(data, dict) else data
     if not isinstance(rows, list) or not rows:
         raise ValueError("Missing or empty directory")
+    return rows
+
+
+def json_directory(source: str, fetch_json) -> list:
+    url, max_mib = JSON_DIRECTORIES[source]
+    data = fetch_json(url, timeout=15, max_bytes=max_mib * 1024 * 1024)
+    now = time.time()
+    if source == "Proxmint":
+        if not isinstance(data, dict) or not _recent_iso(data.get("updatedAt"), now, 3):
+            raise ValueError("Missing or stale Proxmint snapshot")
+        return public_rows(data, "proxies")
+    rows = public_rows(data)
+    # HProxy's status_since is a state transition, not a check time. A stable
+    # endpoint can be weeks old even in a newly published live list.
+    if source == "HProxy" and not any(
+        isinstance(row, dict) and row.get("alive") is True and _recent_iso(row.get("status_since"), now, 24)
+        for row in rows
+    ):
+        raise ValueError("No recent activity in HProxy live list")
     return rows
 
 
