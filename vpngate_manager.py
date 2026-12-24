@@ -41,6 +41,7 @@ socket.getaddrinfo = _ipv4_getaddrinfo
 
 import vpn_utils
 import proxy_server
+import node_feeds
 
 API_URL = "https://www.vpngate.net/api/iphone/"
 PUBLICVPNLIST_URL = os.environ.get("PUBLICVPNLIST_URL", "https://publicvpnlist.com/")
@@ -116,6 +117,14 @@ PROXYSCRAPE_URL = os.environ.get(
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json",
 )
 PROXYSCRAPE_LIMIT = int(os.environ.get("PROXYSCRAPE_LIMIT", "400"))
+VPNGATE_SNAPSHOTS_ENABLED = os.environ.get("VPNGATE_SNAPSHOTS_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
+EXTRA_PROXY_SOURCES = tuple(
+    s.strip().casefold() for s in os.environ.get("EXTRA_PROXY_SOURCES", "GeoNode,PVLProxy,FreshProxy").split(",")
+    if s.strip()
+)
+EXTRA_PROXY_LIMIT = int(os.environ.get("EXTRA_PROXY_LIMIT", "400"))
 PROXIFLY_ENABLED = os.environ.get("PROXIFLY_ENABLED", "0").strip().lower() not in {
     "0", "false", "no", "off",
 }
@@ -191,7 +200,7 @@ SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "Monosans,ProxyScrape,AutoOVPN,VPNGate,VPNGatePool,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly",
+        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly",
     ).split(",")
     if item.strip()
 )
@@ -504,6 +513,9 @@ def get_state() -> dict[str, Any]:
     state.setdefault("proxyscrape_enabled", PROXYSCRAPE_ENABLED)
     state.setdefault("proxyscrape_url", PROXYSCRAPE_URL)
     state.setdefault("proxyscrape_limit", PROXYSCRAPE_LIMIT)
+    state["vpngate_snapshots_enabled"] = VPNGATE_SNAPSHOTS_ENABLED
+    state["extra_proxy_sources"] = list(EXTRA_PROXY_SOURCES) if PROXY_POOL_ENABLED else []
+    state["extra_proxy_limit"] = EXTRA_PROXY_LIMIT
     state.setdefault("proxifly_enabled", PROXIFLY_ENABLED)
     state.setdefault("proxifly_socks5_url", PROXIFLY_SOCKS5_URL)
     state.setdefault("proxifly_https_url", PROXIFLY_HTTPS_URL)
@@ -1139,7 +1151,8 @@ def proxy_entry_to_node(
     cc = str(country_code or "").strip().upper()
     cname = str(country_name or "").strip()
     country_zh = country_display_name(cname) or country_display_name(cc) or cname or cc
-    prefix = "MS" if source == "monosans" else "PS" if source == "proxyscrape" else "PF" if source == "proxifly" else "PRX"
+    prefix = {"monosans": "MS", "proxyscrape": "PS", "proxifly": "PF",
+              "geonode": "GN", "pvlproxy": "PVP", "freshproxy": "FP"}.get(source, "PRX")
     node_id = safe_name("_".join([prefix, cc or "XX", host, str(port), normalized_scheme]))
     now = time.time()
     return {
@@ -2338,6 +2351,127 @@ def publicvpnlist_nodes(
     seen_endpoints.update(node_endpoint_key(node) for node in nodes)
     return nodes, rejected
 
+def _fetch_extra_rows(source: str, country_code: str, page: int) -> list:
+    if source in node_feeds.SNAPSHOTS:
+        raw = fetch_bytes_url(node_feeds.SNAPSHOTS[source], timeout=12, max_bytes=4 * 1024 * 1024)
+        rows = parse_vpngate_rows(raw.decode("utf-8-sig"))
+        if not rows or "OpenVPN_ConfigData_Base64" not in rows[0]:
+            raise ValueError("Invalid VPNGate snapshot")
+        return rows[:MAX_SCAN_ROWS] if MAX_SCAN_ROWS > 0 else rows
+    if source == "PVLProxy":
+        return node_feeds.pvl_proxy_directory(fetch_json_url)
+    if source == "GeoNode":
+        url = node_feeds.geonode_url(page, country_code)
+        return node_feeds.public_rows(fetch_json_url(url, timeout=12, max_bytes=2 * 1024 * 1024), "data")
+    if source == "FreshProxy":
+        return node_feeds.public_rows(fetch_json_url(node_feeds.FRESH_PROXY, timeout=12, max_bytes=4 * 1024 * 1024))
+    raise ValueError("Unknown directory")
+
+
+def _snapshot_node(source: str, row: dict) -> dict:
+    ip = row["IP"]
+    if not is_public_ipv4(ip) or not re.fullmatch(r"[A-Z]{2}", row["CountryShort"]):
+        raise ValueError("invalid_record")
+    encoded = row["OpenVPN_ConfigData_Base64"]
+    try:
+        raw = base64.b64decode(encoded, validate=True)
+        text = node_feeds.snapshot_profile(validate_openvpn_profile(raw), ip)
+    except (TypeError, ValueError, RuntimeError) as exc:
+        raise ValueError("unsafe_profile") from exc
+    node = row_to_node(row, text)
+    node["source"] = "vpngate_snapshot"
+    node["upstream_source"] = source
+    node["country"] = country_display_name(row["CountryShort"]) or node["country"]
+    node["config_hash"] = hashlib.sha256(text.encode()).hexdigest()
+    return node
+
+
+def _extra_proxy_node(source: str, row: dict, now: float) -> dict:
+    if not row.get("ip") or not row.get("port"):
+        raise ValueError("invalid_record")
+    if any(row.get(key) for key in ("username", "password", "user", "auth")):
+        raise ValueError("auth_required")
+    record = node_feeds.PROXY_PARSERS[source](row, now)
+    cc = str(record.country or "").strip().upper()
+    if not re.fullmatch(r"[A-Z]{2}", cc) or cc == "ZZ":
+        raise ValueError("invalid_record")
+    provider = f"{record.owner} {row.get('isp') or ''} {record.asn}".casefold()
+    if any(keyword in provider for keyword in DATACENTER_PROVIDER_KEYWORDS):
+        raise ValueError("datacenter_asn")
+    port = str(row["port"])
+    if not re.fullmatch(r"[0-9]{1,5}", port):
+        raise ValueError("invalid_record")
+    return proxy_entry_to_node(
+        source=source.casefold(), upstream_source=source, scheme=record.scheme,
+        host=str(row["ip"]).strip(), port=int(port), country_code=cc,
+        ping_ms=record.latency, owner=record.owner, asn=record.asn,
+        upstream_fresh=record.fresh, upstream_successes_7d=0,
+    )
+
+
+def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
+                           country_filter: str | None = None) -> tuple[list[dict], dict]:
+    """Fetch independently, then deduplicate in fixed order regardless of network timing."""
+    sources = list(node_feeds.SNAPSHOTS) if VPNGATE_SNAPSHOTS_ENABLED else []
+    if PROXY_POOL_ENABLED:
+        sources.extend(s for s in node_feeds.PROXY_PARSERS if s.casefold() in EXTRA_PROXY_SOURCES)
+    if not sources:
+        return [], {}
+    code = ""
+    if country_filter:
+        code = next((cc for cc in vpn_utils.COUNTRY_CODES if country_matches(country_filter, cc)), "")
+    groups = defaultdict(list)
+    rejected = Counter()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+        jobs = [(source, executor.submit(_fetch_extra_rows, source, code, page))
+                for source in sources
+                for page in ((1, 2) if source == "GeoNode" and not code else (1,))]
+        for source, future in jobs:
+            try:
+                groups[source].extend(future.result())
+            except Exception as exc:
+                rejected[f"{source}_fetch_error"] += 1
+                log_to_json("WARNING", "Main", f"{source} directory failed: {exc}")
+
+    now = time.time()
+    nodes = []
+    for source in sources:
+        snapshot = source in node_feeds.SNAPSHOTS
+        observed = set()
+        batch = []
+        for row in groups[source]:
+            if not isinstance(row, dict):
+                rejected[f"{source}_invalid_record"] += 1
+                continue
+            try:
+                node = _snapshot_node(source, row) if snapshot else _extra_proxy_node(source, row, now)
+            except (TypeError, KeyError, ValueError, OverflowError) as exc:
+                reason = str(exc)
+                if reason not in {"unsafe_profile", "unsupported_protocol", "low_uptime", "invalid_record",
+                                  "datacenter_asn", "auth_required", "stale", "unverified_https"}:
+                    reason = "invalid_record"
+                rejected[f"{source}_{reason}"] += 1
+                continue
+            if country_filter and not country_matches(country_filter, node["country_short"], node["country"]):
+                continue
+            key = node_endpoint_key(node)
+            if key in seen_endpoints or key in observed:
+                rejected[f"{source}_duplicate"] += 1
+                continue
+            reason = "blacklisted" if is_blacklisted(node, blacklist) else hard_candidate_reject_reason(node)
+            if reason:
+                rejected[f"{source}_{reason}"] += 1
+                continue
+            observed.add(key)
+            batch.append(node)
+        if not snapshot and 0 < EXTRA_PROXY_LIMIT < len(batch):
+            batch = balanced_slice(batch, EXTRA_PROXY_LIMIT, Counter(), now)
+        seen_endpoints.update(node_endpoint_key(n) for n in batch)
+        nodes.extend(batch)
+        log_to_json("INFO", "Main", f"{source} returned {len(batch)} new candidate endpoints.")
+    return nodes, dict(rejected)
+
+
 def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
     blacklist = load_blacklist()
     candidates: list[dict[str, Any]] = []
@@ -2524,6 +2658,9 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
             print(f"[proxifly] source failed: {exc}", flush=True)
             log_to_json("WARNING", "Main", f"Proxifly source failed: {exc}")
 
+    extra_nodes, extra_rejected = fetch_extra_candidates(blacklist, seen_endpoints, country_filter)
+    candidates.extend(extra_nodes)
+    rejected.update(extra_rejected)
     if not candidates and vpngate_last_error is not None:
         log_to_json("ERROR", "Main", f"获取官方 API 节点失败: {vpngate_last_error}")
         raise vpngate_last_error

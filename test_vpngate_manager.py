@@ -128,6 +128,7 @@ class NodeLifecycleTests(unittest.TestCase):
              patch.object(manager, "fetch_monosans_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_proxyscrape_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_proxifly_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_extra_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=stream.getvalue()), \
              patch.object(manager, "cached_nodes", return_value=[]), \
              patch.object(manager, "set_state"), patch.object(manager, "log_to_json"):
@@ -539,6 +540,7 @@ class MultiSourceTests(unittest.TestCase):
              patch.object(manager, "fetch_monosans_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_proxyscrape_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_proxifly_candidates", return_value=([], {})), \
+             patch.object(manager, "fetch_extra_candidates", return_value=([], {})), \
              patch.object(manager, "fetch_api_text", return_value=primary_csv), \
              patch.object(manager, "fetch_vpngate_mirror_urls", return_value=["http://150.40.105.12:29202/api/iphone/"]), \
              patch.object(manager, "fetch_text_url", return_value=mirror_csv), \
@@ -740,6 +742,9 @@ class MultiSourceTests(unittest.TestCase):
             "PROXYSCRAPE_ENABLED": "1",
             "PROXYSCRAPE_URL": manager.PROXYSCRAPE_URL,
             "PROXYSCRAPE_LIMIT": str(manager.PROXYSCRAPE_LIMIT),
+            "VPNGATE_SNAPSHOTS_ENABLED": str(int(manager.VPNGATE_SNAPSHOTS_ENABLED)),
+            "EXTRA_PROXY_SOURCES": "GeoNode,PVLProxy,FreshProxy",
+            "EXTRA_PROXY_LIMIT": str(manager.EXTRA_PROXY_LIMIT),
             "PROXIFLY_ENABLED": "0",
             "PROXIFLY_SOCKS5_URL": manager.PROXIFLY_SOCKS5_URL,
             "PROXIFLY_HTTPS_URL": manager.PROXIFLY_HTTPS_URL,
@@ -767,7 +772,10 @@ class MultiSourceTests(unittest.TestCase):
                 f'{key}: "{value}"' in compose or f"{key}: {value}" in compose,
                 f"Missing or mismatched {key} in docker-compose.yml",
             )
-        for token in ("Monosans", "ProxyScrape", "VPNGatePool"):
+        self.assertIn("node_feeds.py", dockerfile)
+        self.assertEqual(tuple(k.lower() for k in expected_pairs["EXTRA_PROXY_SOURCES"].split(",")),
+                         manager.EXTRA_PROXY_SOURCES)
+        for token in ("Monosans", "ProxyScrape", "VPNGatePool", "GeoNode", "VPNGate-AbolDev", "VPNGate-Douyuyin"):
             self.assertIn(token, dockerfile)
             self.assertIn(token, compose)
 

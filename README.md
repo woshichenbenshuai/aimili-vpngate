@@ -131,7 +131,18 @@ sudo apt-get update
 
 探测时通过临时 TUN 接口或上游代理访问 HTTPS 查 IP 服务，并行校验 `generate_204` 真实海外连通性及 `my.ippure.com/v1/info`（风险分 `fraudScore`、真住宅 `isResidential` 与原生/广播 `isBroadcast`，7 天缓存、接口异常自动降级），再结合 IP-API 批量归属与 `ipwho.is` 兜底综合打分。只有近期探测成功、识别为住宅或移动网络、纯度达到 `MIN_PURITY_SCORE=70`、风险分不超 `IPPURE_MAX_FRAUD_SCORE=50` 且通过前缀与运营商检查的出口才进入自动切换池，排序按纯度、真实可达性、原生优先、连续稳定次数与实测延迟综合防降级。本地代理网关同步监测真实流量滑动窗口拨号成功率，遇到连续失败或劣化立即唤醒健康检查与自愈切换。
 
-调度整合 OpenVPN 来源（PublicVPNList、VPNGate 主站及官方镜像、`VPNGatePool` 滚动池在线节点、`AutoOVPN`）与高活率公开 SOCKS5/HTTP 代理池（`Monosans`、`ProxyScrape v4`，并保留可选 `Proxifly`），优先补齐缺少出口的地区，轮换上游来源，单轮同一主机只测一个端口。OpenVPN 节点走 `tun0` 策略路由，SOCKS5/HTTP 节点由本地网关直链上游转发，断线均阻断（502）不回退至本机公网 IP。配置保存在 `vpngate_data/configs/`；PublicVPNList 与 VPNGatePool 均在检测或连接时按需下载并校验 SHA-256。
+调度优先补齐缺少出口的地区，轮换来源，单轮同一主机只测一个端口。OpenVPN 节点走 `tun0` 策略路由，SOCKS5/HTTP 节点由本地网关直链上游转发。上游断线时网关关闭连接。OpenVPN 配置保存在 `vpngate_data/configs/`，PublicVPNList 与 VPNGatePool 在检测或连接时按需下载并校验 SHA-256。
+
+除 PublicVPNList 的 OpenVPN 目录、VPNGate 主站及官方镜像、VPNGatePool、AutoOVPN、Monosans 和 ProxyScrape 外，默认还读取以下目录。管理页可按来源筛选。所有目录只提供候选，跨来源按地址、端口和协议去重。最终统计使用本机实测的独立出口 IP 和出口地区。
+
+| 管理页来源 | 目录和接入条件 |
+| --- | --- |
+| VPNGate-AbolDev、VPNGate-Douyuyin | [AbolDev](https://github.com/AbolDev/vpngate-mirror) 和 [douyuyin123-bit](https://github.com/douyuyin123-bit/vpngate-us-mirror) 发布的两份 VPNGate 快照。只接受单一公网 IPv4、地址匹配且与已核验官方配置模板一致的记录。官方模板变更时需重新审核 |
+| GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 最近 24 小时有检查、至少一次成功、上游在线率至少 50% 的 SOCKS5 或 HTTPS 代理。全量拉取两页，指定地区时直接按国家代码查询 |
+| PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
+| FreshProxy | [Fresh Proxy List](https://github.com/vakhov/fresh-proxy-list) 标记为支持 SOCKS5 或 HTTPS 且最近成功时间距目录更新不超过 3 小时的条目 |
+
+公开节点的可用性会变化，出口评分不能证明运营者可信。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
 
 默认保持严格住宅/移动 IP 纯度（`ALLOW_OPENVPN_PROXY_FLAG=0`）；如需扩展 OpenVPN 地区覆盖，可将 `ALLOW_OPENVPN_PROXY_FLAG=1` 以允许“非机房且非云厂商 ISP、仅被标为 `proxy`”的 OpenVPN 出口（机房与代理池节点仍始终按严格纯度拦截）。
 
@@ -145,7 +156,10 @@ sudo apt-get update
 | `VPNGATE_MIRRORS_ENABLED` / `VPNGATE_MIRROR_LIMIT` | 1 / 4 | 是否从 VPNGate 官方镜像列表并发补采及最多请求的镜像数 |
 | `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | 启用 `vpngate-list-mirror` 滚动池；默认仅保留已验证/可达/当前在线节点，避免离线历史节点浪费探测预算 |
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
-| `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 启用上游 SOCKS5/HTTP 代理池（默认 `Monosans` + `ProxyScrape v4`）及单节点 HTTPS 出口检测超时秒数 |
+| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用两个 VPNGate CSV 快照，每份独立应用 `MAX_SCAN_ROWS` |
+| `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
+| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
+| `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
 | `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 二次纯度复核（风险分/原生/广播）及风险分硬拦截上限 |
@@ -174,7 +188,8 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 ### ✨ Key Features
 
 1. ⚡ **Auto-Collection & Multi-Threaded Probing**:
-   * Periodically fetches OpenVPN sources (PublicVPNList, VPNGate primary + mirrors, verified `VPNGatePool`, `AutoOVPN`) and live-checked SOCKS5/HTTP proxy pools (`Monosans`, `ProxyScrape v4`, with optional `Proxifly`).
+   * Fetches PublicVPNList, VPNGate, VPNGatePool and AutoOVPN. Two additional VPNGate snapshots (AbolDev and Douyuyin) must match known official profile templates. Disable both with `VPNGATE_SNAPSHOTS_ENABLED=0`.
+   * Adds GeoNode, PublicVPNList's separate proxy export and Fresh Proxy List to Monosans and ProxyScrape. Set `EXTRA_PROXY_SOURCES` to a comma-separated subset of `GeoNode,PVLProxy,FreshProxy` or leave it empty to disable all three. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. Only locally verified exits count toward coverage.
    * Prioritizes regions with fewer verified exits and rotates sources such as Monosans, ProxyScrape, AutoOVPN, VPNGate, VPNGatePool, and IPSpeed.
    * PublicVPNList and VPNGatePool profiles are downloaded lazily with SHA-256 verification when a node is tested or connected, while metadata is refreshed in bulk.
    * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.
