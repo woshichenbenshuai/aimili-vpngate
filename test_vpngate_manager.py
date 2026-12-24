@@ -1261,13 +1261,19 @@ class MultiSourceTests(unittest.TestCase):
         wrong_ip_json = '{"ip":"41.90.1.99","fraudScore":2,"isResidential":true,"isBroadcast":false}'
         with patch.object(manager.vpn_utils, "DATA_DIR", manager.DATA_DIR), \
              patch.object(manager.vpn_utils, "IP_CACHE_FILE", cache_file):
-            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=wrong_ip_json)):
-                self.assertIsNone(manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"]))
-            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=good_json)) as run:
-                first = manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"])
-                second = manager.fetch_ippure_info("41.90.1.50", ["--noproxy", "*"])
+            route = ["--noproxy", "*", "--interface", "if!tun8"]
+            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=wrong_ip_json+"\n200")):
+                self.assertEqual(manager.fetch_ippure_info("41.90.1.50", route), {"ippure_status": "mismatch"})
+            with patch.object(manager.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, stdout=good_json+"\n200")) as run:
+                first = manager.fetch_ippure_info("41.90.1.50", route)
+                second = manager.fetch_ippure_info("41.90.1.50", route)
             self.assertEqual(run.call_count, 1)
-            self.assertEqual(first, {"ippure_fraud_score": 6, "ippure_is_residential": True, "ippure_is_broadcast": False})
+            self.assertGreater(first["ippure_checked_at"], 0)
+            self.assertEqual(first, {
+                "ippure_fraud_score": 6, "ippure_is_residential": True, "ippure_is_broadcast": False,
+                "ippure_status": "verified", "ippure_ip": "41.90.1.50", "ippure_checked_at": first["ippure_checked_at"],
+                "ippure_source_id": manager.vpn_utils.ippure_source_id(manager.IPPURE_URL),
+            })
             self.assertEqual(second, first)
 
     def test_reachability_check_and_anti_downgrade_stability_ranking(self):

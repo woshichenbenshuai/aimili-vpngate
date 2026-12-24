@@ -122,7 +122,7 @@ SSH 和管理页面使用主机原有路由。
 
 管理页按实际出口 IP 去重，分别显示**纯净**和**连通**的出口数及地区数。纯净表示通过筛选，连通表示还通过了指定网址的访问检查。默认检查 `generate_204`，收到 HTTP 200 或 204 视为成功。结果只反映检测时对该网址的可达性。地区菜单将只有一个连通出口的地区置顶，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
 
-探测通过临时 TUN 接口或上游代理查询公网出口，结合 IP-API、`ipwho.is` 和 IPPure 的归属及风险信息打分。默认要求近期探测成功、住宅或移动网络、纯度至少 70 分，并通过前缀和运营商检查。IPPure 结果缓存 7 天，风险分超过 50 时按默认策略淘汰。**缺少风险分的出口仍可能通过其余检查，纯度评分无法证明运营者可信或不记录流量。**
+探测通过临时 TUN 接口或上游代理查询公网出口，结合 IP-API、`ipwho.is` 和 IPPure 的归属及风险信息打分。默认要求近期探测成功、住宅或移动网络、本地综合纯度至少 70 分，并通过前缀和运营商检查。
 
 自动全量刷新默认以 **250 个独立纯净出口、65 个地区**为目标。开启连通检测时，还要求其中至少 180 个出口可连通，覆盖 65 个地区，且至少 40 个地区各有两个或更多独立连通出口。达到目标后可提前结束。实际覆盖取决于目录供应和本机网络。
 
@@ -190,7 +190,9 @@ GeoNode 的全局和重点地区候选合并去重，共用默认 400 个名额�
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 800 | Monosans 默认不限，ProxyScrape v4 预筛在线、支持 SSL 且未标记为机房或代理的候选。Proxifly 默认关闭 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 设为 `1` 允许符合上述条件的 OpenVPN 出口忽略 `proxy=true` 标志 |
-| `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 复核，取得风险分时应用阈值 |
+| `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 IPPure 复核。有效风险分超过阈值时，默认淘汰该出口 |
+| `IPPURE_URL` | `https://my.ippure.com/v1/info` | 自查接口。只配置可信且返回格式兼容的 HTTPS 地址。更换接口后需重新查询 |
+| `IPPURE_TIMEOUT_SECONDS` | 8 | 单次 IPPure 查询的超时时间，单位为秒 |
 | `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / https://www.gstatic.com/generate_204 | 检查出口对指定网址的连通性和延迟 |
 | `PROXY_DEGRADE_FAIL_THRESHOLD` / `PROXY_DEGRADE_MAX_SUCCESS_RATE` | 5 / 0.25 | 网关真实流量连续拨号失败阈值与 5 分钟滑动窗口成功率劣化阈值（触发秒级自愈复测） |
 | `IP_INFO_FALLBACK_URL` / `IP_INFO_FALLBACK_WORKERS` | ipwho.is / 4 | ip-api 批量查询缺失时的备用出口归属渠道和并发数 |
@@ -198,6 +200,18 @@ GeoNode 的全局和重点地区候选合并去重，共用默认 400 个名额�
 | `PROBE_RECHECK_INTERVAL_SECONDS` | 21600 | 6 小时后成功记录到期，重新验证后才计入 |
 | `INVALID_BACKOFF_SECONDS` | 1800 | 失败重试起始间隔，连续失败最多延长到 8 倍 |
 | `NODE_RETENTION_SECONDS` | 86400 | 全量刷新时为上游暂时缺失的已验证节点保留历史的时间 |
+
+#### 如何看 IPPure 风险分
+
+程序通过待测隧道或上游代理直接请求 [IPPure 自查接口](https://my.ippure.com/v1/info)，无需浏览器。接口返回的 IP 必须与本次实测出口 IP 完全一致，才会采用评分。
+
+**本地综合纯度越高越好，IPPure 风险分越低越好。** 风险分范围为 0–100，0 是有效分数。默认淘汰风险分超过 50 的出口。查询可能超时、受到限流或没有返回有效分数。缺分的出口仍可能通过其他检查，缺分不代表安全。评分也无法证明运营者可信或不记录流量。
+
+管理页分别显示本地纯度和 IPPure 风险。将鼠标悬停在 IPPure 标签上可查看查询时间。未取得有效评分时，标签显示「无数据」「出口不匹配」等状态。顶部的已评分出口数只统计通过本地纯度策略的独立出口 IP。勾选「仅有 IPPure 评分」可与地区、来源等筛选条件叠加。
+
+常规探测只复用出口 IP 和接口地址均匹配的完整有效结果，缓存期为 7 天。旧版记录缺少匹配信息时需重新检测。后台优先续测仅剩一个连通出口的地区，用剩余的续测名额分批刷新已过期的评分，两项合计最多占每轮预算的四分之一。启用 IPPure 后，在当前代理卡片点击「复测出口」会跳过缓存，发起新查询。
+
+#### 部署要求
 
 Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管理权限。临时探测使用 `tun1` 至 `tun99` 中的空闲编号及对应的路由表 20001 至 20099，结束时清理本次添加的规则和路由。Systemd 可在 `/etc/default/aimilivpn` 调整参数，Docker 可在 Compose 的 `environment` 中调整。
 
@@ -224,7 +238,7 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * GeoNode starts with two global pages and continues up to six while pages are full. It can add one page per priority region with fewer than two distinct reachable exits, up to five extra pages. When connectivity checks are off, it counts qualifying exits instead. All pages share the same cap after deduplication. Up to one fifth of the cap is reserved for priority regions when the feed exceeds the cap. A regional refresh requests just one page.
    * The full PublicVPNList catalog is retained by default. Set `PUBLICVPNLIST_FILTER_CANDIDATES=1` to enable additional filtering.
    * All sources exclude blocked IP prefixes. Downloaded profiles have size limits, restricted file permissions and hash checks when a digest is available.
-   * Checks each exit through a temporary tunnel or upstream proxy. By default, residential or mobile exits must pass provider checks and score at least 70. IPPure fraud scores above 50 disqualify an exit under the defaults. An exit can still qualify without a fraud score. These checks cannot establish operator trust or logging practices.
+   * Checks each exit through a temporary tunnel or upstream proxy. By default, residential or mobile exits must pass provider checks and reach a local purity score of at least 70. The [IPPure check](#ippure-risk-checks) supplies a separate risk score.
    * Scheduled full refreshes target 250 distinct qualifying exits in 65 regions. With connectivity checks enabled, at least 180 must reach the test URL (HTTP 200 or 204), with 65 reachable regions and at least 40 regions with two or more distinct reachable exits. Only a shortfall below 100 qualifying exits or 50 qualifying regions triggers the 90-second refill interval. If either configured target is lower, its threshold follows that target.
    * Each cycle tests up to 160 candidates in batches of 20 with 10 workers. Global cycles with connectivity checks and a budget of at least 20 can use up to one eighth for priority regions with fewer than two reachable exits (`PRIORITY_COUNTRIES=TW,SG,DE,FR,NL`). When the corresponding targets are unmet, up to three eighths go to finding second exits and up to one fifth to untested rolling VPNGate candidates with recent upstream successes. Remaining slots are balanced across regions.
    * Regions with one distinct exit can use up to one quarter of the probe budget for early renewal, by default in the last 32 minutes. Where reachability is missing, otherwise qualifying exits can retry after an hour by default, with longer waits after repeated failures.
@@ -246,6 +260,16 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * Provides quick statuses, starts/stops the daemon, resets passwords, and changes bind hosts.
 
 ---
+
+### IPPure risk checks
+
+With `IPPURE_ENABLED=1` (default), the service calls [IPPure](https://my.ippure.com/v1/info) through the tunnel or proxy under test. No browser is needed. The reported IP must match the measured exit IP exactly. `IPPURE_URL` defaults to `https://my.ippure.com/v1/info`. Only configure a trusted HTTPS endpoint with the same response format. `IPPURE_TIMEOUT_SECONDS` defaults to 8 seconds per request.
+
+Higher local purity is better. Lower IPPure risk is better. Risk ranges from 0 to 100, including a valid score of zero. By default, scores above `IPPURE_MAX_FRAUD_SCORE=50` disqualify the exit. Some exits may qualify without a score. Missing scores do not imply safety, and scores cannot establish operator trust or logging practices.
+
+The dashboard labels IPPure results separately. Hover over the IPPure badge for the query time. Missing scores show a status such as unavailable or exit mismatch. The scored exit count covers distinct IPs that passed local purity checks. Combine **仅有 IPPure 评分** (scored only) with the region or source filters.
+
+Routine probes reuse complete, valid results for seven days only when both the exit IP and endpoint URL match. Older records without matching information require a fresh check. The scheduler prioritizes regions with only one reachable exit, then refreshes expired scores within the same quarter of the probe budget. Click **复测出口** on the active proxy card to request a new score without using the cache.
 
 ### Additional proxy filters
 

@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 from __future__ import annotations
+import hashlib
+import ipaddress
 import json
 import os
 import re
@@ -20,6 +22,12 @@ DATA_DIR = (
     else ROOT_DIR / "vpngate_data"
 )
 IP_CACHE_FILE = DATA_DIR / "ip_cache.json"
+IPPURE_DEFAULT_URL = "https://my.ippure.com/v1/info"
+IPPURE_TTL_SECONDS = 7 * 24 * 3600
+IP_INFO_TTL_SECONDS = 7 * 24 * 3600
+IPPURE_FIELDS = ("ippure_fraud_score", "ippure_is_residential", "ippure_is_broadcast", "ippure_checked_at")
+_IP_INFO_FIELDS = ("owner", "asn", "as_name", "location", "exit_country", "ip_type", "quality",
+                   "is_proxy", "is_hosting", "is_mobile", "ip_info_source")
 IP_INFO_FALLBACK_URL = os.environ.get("IP_INFO_FALLBACK_URL", "https://ipwho.is/{ip}")
 IP_INFO_FALLBACK_WORKERS = max(1, int(os.environ.get("IP_INFO_FALLBACK_WORKERS", "4")))
 
@@ -518,7 +526,8 @@ def load_ip_cache() -> dict[str, dict[str, Any]]:
     with ip_cache_lock:
         try:
             if IP_CACHE_FILE.exists():
-                return json.loads(IP_CACHE_FILE.read_text(encoding="utf-8"))
+                data = json.loads(IP_CACHE_FILE.read_text(encoding="utf-8"))
+                return data if isinstance(data, dict) else {}
         except Exception:
             pass
         return {}
@@ -581,40 +590,72 @@ def fetch_ipwhois_info(ip: str) -> dict[str, Any] | None:
         print(f"[enrich_ip_info] fallback lookup failed for {ip}: {exc}", flush=True)
         return None
 
-def get_cached_ippure(ip: str, ttl_seconds: int = 7 * 24 * 3600) -> dict[str, Any] | None:
-    if not ip:
+def valid_ippure_score(value: Any) -> bool:
+    """Keep fractional risk values. The bounds exclude NaN and infinities."""
+    return type(value) in (int, float) and 0 <= value <= 100
+
+
+def ippure_source_id(source: str) -> str:
+    """Identify an exact endpoint without storing URL parameters in the cache."""
+    if not isinstance(source, str) or not source.strip():
+        return ""
+    return hashlib.sha256(source.encode("utf-8")).hexdigest()
+
+
+def _valid_ip(ip: str) -> bool:
+    if not isinstance(ip, str):
+        return False
+    try:
+        return str(ipaddress.IPv4Address(ip)) == ip
+    except ValueError:
+        return False
+
+
+def _fresh_at(stamp: Any, now: float, ttl: int) -> bool:
+    return (type(stamp) in (int, float) and 0 < stamp <= now
+            and type(ttl) is int and now - stamp < ttl)
+
+
+def valid_ippure_fields(entry: dict[str, Any], now: float, ttl: int = IPPURE_TTL_SECONDS) -> bool:
+    return (valid_ippure_score(entry.get("ippure_fraud_score"))
+            and type(entry.get("ippure_is_residential")) is bool
+            and type(entry.get("ippure_is_broadcast")) is bool
+            and _fresh_at(entry.get("ippure_checked_at"), now, ttl))
+
+
+def get_cached_ippure(ip: str, ttl_seconds: int = IPPURE_TTL_SECONDS, *,
+                      source: str = IPPURE_DEFAULT_URL) -> dict[str, Any] | None:
+    fingerprint = ippure_source_id(source)
+    if not fingerprint or not _valid_ip(ip):
         return None
-    now = time.time()
-    with ip_cache_lock:
-        cache = load_ip_cache()
-        entry = cache.get(ip)
-        if not isinstance(entry, dict):
-            return None
-        cached_at = float(entry.get("ippure_cached_at") or 0)
-        if "ippure_fraud_score" in entry and now - cached_at < ttl_seconds:
-            return {
-                "ippure_fraud_score": entry.get("ippure_fraud_score"),
-                "ippure_is_residential": entry.get("ippure_is_residential"),
-                "ippure_is_broadcast": entry.get("ippure_is_broadcast"),
-            }
-    return None
+    entry = load_ip_cache().get(ip)
+    if (not isinstance(entry, dict) or entry.get("ippure_ip") != ip
+            or entry.get("ippure_source_id") != fingerprint
+            or not valid_ippure_fields(entry, time.time(), ttl_seconds)):
+        return None
+    return {k: entry[k] for k in IPPURE_FIELDS}
 
 
-def save_cached_ippure(ip: str, ippure: dict[str, Any]) -> None:
-    if not ip or not isinstance(ippure, dict):
+def save_cached_ippure(ip: str, ippure: dict[str, Any], *, source: str = IPPURE_DEFAULT_URL) -> None:
+    fingerprint = ippure_source_id(source)
+    if (not fingerprint or not _valid_ip(ip) or not isinstance(ippure, dict)
+            or ippure.get("ip", ip) != ip or ippure.get("ippure_ip", ip) != ip
+            or ippure.get("ippure_source_id", fingerprint) != fingerprint
+            or not valid_ippure_fields(ippure, time.time())):
         return
-    now = time.time()
     with ip_cache_lock:
         cache = load_ip_cache()
         existing = dict(cache.get(ip) or {}) if isinstance(cache.get(ip), dict) else {}
-        existing.update({
-            "ippure_fraud_score": ippure.get("ippure_fraud_score"),
-            "ippure_is_residential": ippure.get("ippure_is_residential"),
-            "ippure_is_broadcast": ippure.get("ippure_is_broadcast"),
-            "ippure_cached_at": now,
-        })
+        existing.pop("ippure_cached_at", None)
+        existing.update({k: ippure[k] for k in IPPURE_FIELDS})
+        existing.update(ippure_ip=ip, ippure_source_id=fingerprint)
         cache[ip] = existing
         save_ip_cache(cache)
+
+
+def _ip_info_fields(entry: dict[str, Any]) -> dict[str, Any]:
+    # Lookup metadata and IPPure share a file but have independent lifetimes.
+    return {key: entry[key] for key in _IP_INFO_FIELDS if key in entry}
 
 
 def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
@@ -629,13 +670,11 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         ip = node.get("ip") or node.get("remote_host")
         if not ip:
             continue
-        if (
-            ip in cache
-            and "exit_country" in cache[ip]
-            and "is_hosting" in cache[ip]
-            and now - cache[ip].get("cached_at", 0) < 7 * 24 * 3600
-        ):
-            node.update(cache[ip])
+        entry = cache.get(ip)
+        if (isinstance(entry, dict) and isinstance(entry.get("exit_country"), str)
+                and type(entry.get("is_hosting")) is bool
+                and _fresh_at(entry.get("cached_at"), now, IP_INFO_TTL_SECONDS)):
+            node.update(_ip_info_fields(entry))
         else:
             if ip not in ips_to_query:
                 ips_to_query.append(ip)
@@ -714,9 +753,8 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
                     info = future.result()
                 except Exception:
                     info = None
-                if info:
-                    info["cached_at"] = now
-                    new_entries[ip] = info
+                if isinstance(info, dict) and info:
+                    new_entries[ip] = {**_ip_info_fields(info), "cached_at": now}
 
     if not new_entries:
         return
@@ -727,7 +765,7 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
         for ip, entry in new_entries.items():
             existing = cache.get(ip)
             if isinstance(existing, dict):
-                merged = dict(existing)
+                merged = {k: v for k, v in existing.items() if k not in _IP_INFO_FIELDS}
                 merged.update(entry)
                 cache[ip] = merged
             else:
@@ -738,4 +776,4 @@ def enrich_ip_info(nodes: list[dict[str, Any]]) -> None:
     for node in nodes:
         ip = node.get("ip") or node.get("remote_host")
         if ip in new_entries:
-            node.update(new_entries[ip])
+            node.update(_ip_info_fields(new_entries[ip]))
