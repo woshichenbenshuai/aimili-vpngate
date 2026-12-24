@@ -33,9 +33,9 @@ ENV PYTHONUNBUFFERED=1 \
     MONOSANS_LIMIT=0 \
     PROXYSCRAPE_ENABLED=1 \
     PROXYSCRAPE_URL=https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json \
-    PROXYSCRAPE_LIMIT=400 \
+    PROXYSCRAPE_LIMIT=800 \
     VPNGATE_SNAPSHOTS_ENABLED=1 \
-    EXTRA_PROXY_SOURCES=GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint \
+    EXTRA_PROXY_SOURCES=GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix \
     EXTRA_PROXY_LIMIT=400 \
     PROXIFLY_ENABLED=0 \
     PROXIFLY_SOCKS5_URL=https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.json \
@@ -47,8 +47,11 @@ ENV PYTHONUNBUFFERED=1 \
     MAX_TEST_NODES=20 \
     MAX_TEST_WORKERS=10 \
     MAINTENANCE_PROBE_NODES=160 \
-    TARGET_VALID_NODES=100 \
-    TARGET_VALID_COUNTRIES=50 \
+    TARGET_VALID_NODES=250 \
+    TARGET_VALID_COUNTRIES=65 \
+    TARGET_REACHABLE_NODES=180 \
+    TARGET_REDUNDANT_COUNTRIES=40 \
+    PRIORITY_COUNTRIES=TW,SG,DE,FR,NL \
     REFILL_INTERVAL_SECONDS=90 \
     NODE_RETENTION_SECONDS=86400 \
     MAX_SCAN_ROWS=1000 \
@@ -68,7 +71,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_DEGRADE_MAX_SUCCESS_RATE=0.25 \
     PROXY_DEGRADE_SLOW_MS=3500 \
     PROBE_RECHECK_INTERVAL_SECONDS=21600 \
-    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha,VPNGate-AJX,VPNGate-Ezedin63,VPNGate-Aura \
+    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha,VPNGate-AJX,VPNGate-Ezedin63,VPNGate-Aura \
     MAX_NODE_SESSIONS=30 \
     MAX_NODE_PING=350 \
     MIN_NODE_SPEED=1000000 \
@@ -87,7 +90,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY proxy_server.py vpn_utils.py node_feeds.py node_stability.py vpngate_manager.py ./
+COPY proxy_server.py vpn_utils.py node_feeds.py node_stability.py coverage_metrics.py vpngate_manager.py ./
 
 RUN mkdir -p /data
 

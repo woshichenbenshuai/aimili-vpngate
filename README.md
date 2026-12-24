@@ -120,13 +120,19 @@ SSH 和管理页面使用主机原有路由。
 
 ### 🧪 节点持续化筛选
 
-管理页按实际出口 IP 去重，分别显示**纯净**和**连通**的出口数及地区数。纯净表示通过筛选，连通表示还通过了指定网址的访问检查。默认检查 `generate_204`，收到 HTTP 200 或 204 视为成功。结果只反映检测时对该网址的可达性。地区菜单优先按连通数排序，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
+管理页按实际出口 IP 去重，分别显示**纯净**和**连通**的出口数及地区数。纯净表示通过筛选，连通表示还通过了指定网址的访问检查。默认检查 `generate_204`，收到 HTTP 200 或 204 视为成功。结果只反映检测时对该网址的可达性。地区菜单将只有一个连通出口的地区置顶，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
 
 探测通过临时 TUN 接口或上游代理查询公网出口，结合 IP-API、`ipwho.is` 和 IPPure 的归属及风险信息打分。默认要求近期探测成功、住宅或移动网络、纯度至少 70 分，并通过前缀和运营商检查。IPPure 结果缓存 7 天，风险分超过 50 时按默认策略淘汰。**缺少风险分的出口仍可能通过其余检查，纯度评分无法证明运营者可信或不记录流量。**
 
-启用连通性检查时，调度优先补齐缺少连通出口的地区。自动全量刷新按已连通的独立纯净出口和地区数判断是否提前结束，每轮默认最多检测 160 个候选。关闭检查时按纯净数判断。只有纯净出口数或纯净地区数未达目标，才会触发快速补充。
+自动全量刷新默认以 **250 个独立纯净出口、65 个地区**为目标。开启连通检测时，还要求其中至少 180 个出口可连通，覆盖 65 个地区，且至少 40 个地区各有两个或更多独立连通出口。达到目标后可提前结束。实际覆盖取决于目录供应和本机网络。
+
+每轮仍最多检测 160 个候选。开启连通检测、全局预算至少 20 个时，最多用 1/8 补充连通出口不足两个的重点地区。备用地区数未达标时，最多用 3/8 为单出口地区寻找第二个出口。连通出口总数不足时，最多用 1/5 检测上游近期多次成功、本机尚未验证的 VPNGate 滚动池候选。剩余名额按地区均衡分配。
 
 地区只剩一个独立出口时，默认会在最后一次验证到期前 32 分钟内安排复测，最多占每轮预算的四分之一。多个节点共用同一出口时，以最新的有效记录为准。缺少连通出口的地区会提前重试纯度合格但连通失败的节点，默认首次等待 1 小时，连续失败后延长。过去 24 小时内曾成功的出口如果临时失效，前两次失败经过正常退避后可优先复测。调度跳过当前活动主机。
+
+点击「单出口」可筛选只有一个独立连通出口的地区。展开「地区地图 · 24 小时趋势 · 稳定排行」可查看全池覆盖。地图按地区近似位置标点。趋势显示连通出口、连通地区和有备用的地区数，`coverage_history.json` 每 5 分钟保留一条汇总，保留最近 24 小时。关闭连通检测后仅显示纯净出口和地区趋势。
+
+稳定榜按出口 IP 去重，最多列出 5 个当前连通的节点。入榜要求近 24 小时至少检测 3 次且成功率 ≥ 50%，依次比较按样本数平滑的成功率、掉线次数和延迟中位数。
 
 管理页选择「仅看连通出口（去重）」可按出口 IP 筛选。近 24 小时统计从升级后开始，按节点记录检测成功次数、检测总数、成功延迟中位数和意外掉线次数。开启连通检测时，成功要求同时通过纯度和连通检查。中位数取最近 101 次有正延迟记录的成功检测。检测成功率受采样频率影响，不能代表持续在线时长。活动连接的连续成功样本最多缓冲 5 分钟，进程异常退出时可能丢失尚未落盘的样本。节点暂时离池后，`stability_history.json` 用端点和配置的摘要保留窗口内的数值样本，重新入池仍需验证。
 
@@ -148,7 +154,7 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | VPNGate-AJX | [atajanofficial](https://github.com/atajanofficial/ajx-vpn-server-list) 的 JSON 快照，校验官方上游、24 小时内的刷新时间、文件大小、SHA-256、记录数和配置中的协议及端口 |
 | VPNGate-Ezedin63、VPNGate-Aura | [ezedin63](https://github.com/ezedin63/vpngate-mirror) 和 [aura-vpn](https://github.com/mazenosman968-maker/aura-vpn) 的 VPNGate CSV 快照 |
 | VPNGate-Skykov | [skykov](https://github.com/skykov/gate-pool) 滚动池的目录和配置固定到同一 GitHub 提交，校验目录与配置摘要，并核对官方配置模板 |
-| GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 近 24 小时检查过、至少成功一次且在线率 ≥ 50% 的 SOCKS5 或 HTTPS 代理。全量先取两页，满页时继续，最多 6 页。指定地区只按国家代码取一页 |
+| GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 近 24 小时检查过、至少成功一次且在线率 ≥ 50% 的 SOCKS5 或 HTTPS 代理。全量先取两页，满页时继续，最多 6 页。另为独立连通出口不足两个的重点地区各取一页，最多加取 5 页。关闭连通检测时按纯净出口数判断。手动指定地区只取该地区一页 |
 | PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
 | FreshProxy | [Fresh Proxy List](https://github.com/vakhov/fresh-proxy-list) 标记为支持 SOCKS5 或 HTTPS 且最近成功时间距目录更新不超过 3 小时的条目 |
 | IPLocate | [IPLocate](https://github.com/iplocate/free-proxy-list) 仅在指定地区刷新时查询对应国家的 SOCKS5 和 HTTPS 条目，跳过无地区信息的全量列表 |
@@ -156,17 +162,23 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | ProxyHealth | [ProxyHealth](https://github.com/xyzs996/free-proxy-health-list) 近 3 小时的直接检测记录，要求支持 HTTPS、住宅或无线网络、连续成功至少 2 次且 `threat=none` |
 | HProxy | [HProxy](https://github.com/hproxy-com/free-proxy-list/blob/main/live.json) 目录近 24 小时须有状态变化记录。仅保留在线的 SOCKS5 或 HTTPS 代理，要求 24 小时在线率 ≥ 60%、至少 5 次检查 |
 | Proxmint | [Proxmint](https://proxmint.com/free-proxies) 近 3 小时的快照，仅保留在线率 ≥ 50% 的 SOCKS5 代理。见下方[数据署名](#proxy-data-attribution) |
+| ProxyMonster | [ProxyMonster](https://github.com/proxy-monster/free-proxy-list) 的 HTTPS 或 SOCKS5 代理。快照和检查均在最近 3 小时内，条目数须匹配，至少检查 2 次，在线率 ≥ 50%，排除标记为透明的代理 |
+| Feix | [Feix](https://github.com/maximilianfeix/free-proxy-list) 的 HTTP 或 SOCKS5 代理。最近 3 小时检查过、连续成功至少 2 次，要求支持 HTTPS，`basic`、`confirm`、`content`、`https` 均通过，`hosting` 和 `blocklisted` 均为 `false` |
 
-公开节点的可用性会变化。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
+GeoNode 的全局和重点地区候选合并去重，共用默认 400 个名额。超过上限时，最多预留 1/5 给重点地区，未用名额回到全局分配。
 
-默认保持严格住宅/移动 IP 纯度（`ALLOW_OPENVPN_PROXY_FLAG=0`）；如需扩展 OpenVPN 地区覆盖，可将 `ALLOW_OPENVPN_PROXY_FLAG=1` 以允许“非机房且非云厂商 ISP、仅被标为 `proxy`”的 OpenVPN 出口（机房与代理池节点仍始终按严格纯度拦截）。
+**ProxyMonster 和 Feix 仅用于浏览普通公开网页。** 目录发布者不担保节点运营者的身份或连接安全。请遵守服务条款，保持 HTTPS 证书验证，避免传输敏感信息。
+
+默认要求住宅或移动网络出口。设置 `ALLOW_OPENVPN_PROXY_FLAG=1` 可接受非机房、非云厂商 ISP 中仅被标为 `proxy` 的 OpenVPN 出口。机房与代理池节点仍按严格策略筛选。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | ---: | --- |
-| `TARGET_VALID_NODES` / `TARGET_VALID_COUNTRIES` | 100 / 50 | 独立出口和地区的补充目标，实际数量取决于上游和 VPS 网络 |
+| `TARGET_VALID_NODES` / `TARGET_VALID_COUNTRIES` | 250 / 65 | 独立纯净出口和地区目标。开启连通检测时，连通地区也以 65 为目标 |
+| `TARGET_REACHABLE_NODES` / `TARGET_REDUNDANT_COUNTRIES` | 180 / 40 | 独立连通出口数和至少有两个独立连通出口的地区数目标，分别以纯净出口和地区目标为上限 |
+| `PRIORITY_COUNTRIES` | TW,SG,DE,FR,NL | 默认优先补充台湾、新加坡、德国、法国和荷兰，按两位地区代码配置，逗号分隔 |
 | `MAINTENANCE_PROBE_NODES` | 160 | 每轮最多检测的候选数 |
 | `MAX_TEST_NODES` / `MAX_TEST_WORKERS` | 20 / 10 | 每批数量上限和每批并发上限 |
-| `REFILL_INTERVAL_SECONDS` | 90 | 纯净出口数或地区数不足时的快速补充间隔，单位为秒 |
+| `REFILL_INTERVAL_SECONDS` | 90 | 仅在纯净出口少于 100 个或纯净地区少于 50 个时快速补充，单位为秒。若对应目标更低，按该目标触发 |
 | `PUBLICVPNLIST_MAX_COUNTRY_PAGES` | 80 | JSON 目录不可用时，HTML 回退最多并行抓取的地区页面数 |
 | `VPNGATE_MIRRORS_ENABLED` / `VPNGATE_MIRROR_LIMIT` | 1 / 4 | 是否从 VPNGate 官方镜像列表并发补采及最多请求的镜像数 |
 | `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | VPNGate 滚动池总开关，默认仅保留上游已验证、可达或当前在线的候选 |
@@ -174,10 +186,10 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
 | `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 10 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
-| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
+| `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
-| `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
-| `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
+| `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 800 | Monosans 默认不限，ProxyScrape v4 预筛在线、支持 SSL 且未标记为机房或代理的候选。Proxifly 默认关闭 |
+| `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 设为 `1` 允许符合上述条件的 OpenVPN 出口忽略 `proxy=true` 标志 |
 | `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 复核，取得风险分时应用阈值 |
 | `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / https://www.gstatic.com/generate_204 | 检查出口对指定网址的连通性和延迟 |
 | `PROXY_DEGRADE_FAIL_THRESHOLD` / `PROXY_DEGRADE_MAX_SUCCESS_RATE` | 5 / 0.25 | 网关真实流量连续拨号失败阈值与 5 分钟滑动窗口成功率劣化阈值（触发秒级自愈复测） |
@@ -207,12 +219,14 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * Fetches PublicVPNList, VPNGate and AutoOVPN. Ten additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired, Grank, Zdev, Thiha, AJX, Ezedin63 and Aura) require a known official profile template. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all ten. AJX checks the upstream URL, 24-hour timestamp, file size, SHA-256, record count and profile transport details.
    * Grank checks the source, row count and 24-hour timestamp in each Linux, Windows and macOS snapshot. Zdev limits `seen.json` to 16 MiB and accepts records seen within 48 hours. Thiha requires `metadata.json` from the last 24 hours with a row count matching `servers.csv`.
    * `VPNGATE_POOL_ENABLED=1` enables the rolling pools. VPNGate-Skykov pins the catalog and profiles to one GitHub commit, verifies their hashes and checks the official profile template. Set `SKYKOV_POOL_ENABLED=0` to turn off Skykov alone. PublicVPNList and rolling pool profiles are downloaded on demand.
-   * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint`. Use a comma-separated subset or leave it empty to disable all eight. IPLocate runs only on country refreshes. GeoNode fetches two pages globally, continuing while pages are full up to six, or one page for a specific country.
-   * Each extra directory and ProxyScrape default to 400 candidates (`EXTRA_PROXY_LIMIT` and `PROXYSCRAPE_LIMIT`). Above these limits, selection uses probe history, favors distinct hosts and balances regions.
-   * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.
-   * Deny-listed IP prefixes remain blocked for every source; downloaded profiles are size-limited, hash-checked when available, and stored with restricted permissions.
+   * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix`. Use a comma-separated subset or leave it empty to disable all ten. IPLocate runs only on country refreshes.
+   * Each extra directory defaults to 400 candidates (`EXTRA_PROXY_LIMIT`). ProxyScrape defaults to 800 (`PROXYSCRAPE_LIMIT`). Above these limits, selection uses probe history, favors distinct hosts and balances regions.
+   * GeoNode starts with two global pages and continues up to six while pages are full. It can add one page per priority region with fewer than two distinct reachable exits, up to five extra pages. When connectivity checks are off, it counts qualifying exits instead. All pages share the same cap after deduplication. Up to one fifth of the cap is reserved for priority regions when the feed exceeds the cap. A regional refresh requests just one page.
+   * The full PublicVPNList catalog is retained by default. Set `PUBLICVPNLIST_FILTER_CANDIDATES=1` to enable additional filtering.
+   * All sources exclude blocked IP prefixes. Downloaded profiles have size limits, restricted file permissions and hash checks when a digest is available.
    * Checks each exit through a temporary tunnel or upstream proxy. By default, residential or mobile exits must pass provider checks and score at least 70. IPPure fraud scores above 50 disqualify an exit under the defaults. An exit can still qualify without a fraud score. These checks cannot establish operator trust or logging practices.
-   * The dashboard counts distinct qualifying exit IPs and regions separately from the subset that also reached the test URL (HTTP 200 or 204). With connectivity checks enabled, scheduled full refreshes prioritize gaps in reachable coverage and use that subset for the default targets of 100 exits and 50 regions. Each cycle tests up to 160 candidates in batches of 20 with 10 workers. Only a shortfall in qualifying exits or regions triggers the 90-second refill interval.
+   * Scheduled full refreshes target 250 distinct qualifying exits in 65 regions. With connectivity checks enabled, at least 180 must reach the test URL (HTTP 200 or 204), with 65 reachable regions and at least 40 regions with two or more distinct reachable exits. Only a shortfall below 100 qualifying exits or 50 qualifying regions triggers the 90-second refill interval. If either configured target is lower, its threshold follows that target.
+   * Each cycle tests up to 160 candidates in batches of 20 with 10 workers. Global cycles with connectivity checks and a budget of at least 20 can use up to one eighth for priority regions with fewer than two reachable exits (`PRIORITY_COUNTRIES=TW,SG,DE,FR,NL`). When the corresponding targets are unmet, up to three eighths go to finding second exits and up to one fifth to untested rolling VPNGate candidates with recent upstream successes. Remaining slots are balanced across regions.
    * Regions with one distinct exit can use up to one quarter of the probe budget for early renewal, by default in the last 32 minutes. Where reachability is missing, otherwise qualifying exits can retry after an hour by default, with longer waits after repeated failures.
    * Filter to unique reachable exits and compare recorded checks over the last 24 hours. The median uses up to 101 successful positive latency readings. Check success rates depend on sampling frequency. Active checks can be buffered for up to five minutes before being saved. With connectivity checks enabled, failover requires a recent confirmed connection. Nodes with four or more checks and less than 50% success temporarily leave automatic selection until their rolling results improve.
 2. 🔒 **Anti-Lockout Routing (Policy Routing)**:
@@ -223,6 +237,8 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 4. 🖥️ **Modern Web UI Panel**:
    * Sleek dark/light responsive console (default port `17002`).
    * Provides real-time geolocation, ISP, ASN, latency, and IP-type (residential/datacenter) detection.
+   * Filter regions with a single reachable exit or expand the coverage panel. Its map uses approximate regional locations. The 24-hour trend shows reachable exits, reachable regions and regions with backups. `coverage_history.json` keeps one aggregate sample per five-minute interval. When connectivity checks are off, the trend shows qualifying exits and regions only.
+   * The stability table lists up to five currently reachable nodes with distinct exit IPs, at least three checks in 24 hours and ≥ 50% success. Ranking uses the smoothed success rate, then fewer drops and lower median latency.
    * Enables manual node selection, blacklist resets, proxy speed-testing, and logs query.
    * Secured by password authentication.
 5. 🛠️ **CLI Utility (ml)**:
@@ -233,7 +249,7 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 
 ### Additional proxy filters
 
-These four directories participate in both global and country refreshes.
+These directories participate in both global and country refreshes. Use ProxyMonster and Feix only for browsing ordinary public web pages. Directory publishers cannot guarantee operator identity or connection security. Keep HTTPS certificate verification enabled and avoid sending sensitive data.
 
 | Directory | Candidate requirements |
 | --- | --- |
@@ -241,6 +257,8 @@ These four directories participate in both global and country refreshes.
 | ProxyHealth | Direct checks within 3 hours, HTTPS support, residential or wireless network, ≥ 2 consecutive successes and `threat=none` |
 | HProxy | The feed must show a status change within 24 hours. Only online SOCKS5 or HTTPS entries with ≥ 60% uptime over 24 hours and ≥ 5 checks qualify |
 | Proxmint | SOCKS5 entries with ≥ 50% uptime from a snapshot no older than 3 hours |
+| [ProxyMonster](https://github.com/proxy-monster/free-proxy-list) | HTTPS or SOCKS5, matching row count, snapshot and checks within 3 hours, ≥ 2 checks and ≥ 50% uptime. Excludes entries marked transparent |
+| [Feix](https://github.com/maximilianfeix/free-proxy-list) | HTTP or SOCKS5 checked within 3 hours, ≥ 2 consecutive successes, HTTPS support, `basic`, `confirm`, `content` and `https` checks passed, `hosting=false` and `blocklisted=false` |
 
 ### Proxy data attribution
 

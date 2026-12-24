@@ -23,7 +23,9 @@ class DashboardTests(unittest.TestCase):
         setup = "const ids = " + json.dumps(ids) + ";\n" + """
             const assert = require("assert").strict;
             const elements = new Map(ids.map(id => [id, {
-                value: "", dataset: {}, style: {}, addEventListener() {}, querySelector() {return {};}
+                value: "", dataset: {}, style: {}, hidden: id === "coverage_details",
+                addEventListener(type, fn) { this[type] = fn; }, querySelector() {return {};},
+                setAttribute(k, v) {this[k] = v;}, focus() {}
             }]));
             const document = {getElementById: id => elements.get(id), addEventListener() {}};
             // Keep automatic loading and polling idle. Tests supply the data directly.
@@ -125,6 +127,72 @@ class DashboardTests(unittest.TestCase):
             assert.deepEqual(getFilteredNodes().map(n => n.id), ["z", "a"]);
             state.connectivity_check_enabled = false;
             assert.deepEqual(getFilteredNodes().map(n => n.id), ["z", "a", "failed", "unknown"]);
+        """)
+
+    def test_single_exit_regions_use_global_counts_and_only_verified_exit_countries(self):
+        self.run_dashboard("""
+            const jp = {ready: true, reachable: true, exit_country: "日本", exit_ip: "203.0.113.1"};
+            state = {connectivity_check_enabled: true, reachable_by_country: {日本: 1, 美国: 3, 台湾: 1},
+                     valid_by_country: {日本: 2, 美国: 4, 台湾: 1}, single_exit_countries: 2, redundant_countries: 1};
+            nodes = [{...jp, id: "us", exit_country: "美国", exit_ip: "203.0.113.2"},
+                     {...jp, id: "first"}, {...jp, id: "second"},
+                     {...jp, id: "tw", exit_country: "台湾", exit_ip: "203.0.113.3"},
+                     {...jp, id: "failed", reachable: false, exit_ip: "203.0.113.4"},
+                     {...jp, id: "entry", exit_country: "", country: "日本", exit_ip: "203.0.113.5"}];
+            updateCountryFilter();
+            const options = $("country_filter").innerHTML;
+            assert.ok(options.indexOf("日本") < options.indexOf("美国"));
+            currentPage = 3;
+            $("single_filter").onclick();
+            assert.equal(currentPage, 1);
+            assert.equal($("single_count").textContent, 2);
+            assert.equal($("backup_count").textContent, 1);
+            assert.equal($("single_filter")["aria-pressed"], "true");
+            assert.deepEqual(currentPageNodes.map(n => n.id), ["first", "tw"]);
+            $("search").value = "second";
+            assert.deepEqual(getFilteredNodes().map(n => n.id), ["second"]);
+            $("search").value = "";
+            $("single_regions").click({target: {closest: () => ({dataset: {region: "台湾"}})}});
+            assert.deepEqual(currentPageNodes.map(n => n.id), ["tw"]);
+            $("single_filter").onclick();
+            assert.equal($("pool_filter").value, "");
+            assert.equal($("country_filter").value, "台湾");
+        """)
+
+    def test_coverage_map_observed_history_and_stable_leader_order(self):
+        self.run_dashboard("""
+            const now = Math.floor(Date.now() / 1000);
+            const record = (ago, n) => ({at: now - ago, reachable_nodes: n, reachable_countries: 2,
+                redundant_countries: 1, valid_nodes: n + 2, valid_countries: 3});
+            const leader = {id: "one", country: "日本", success_pct: 90, checks: 10, median_ms: 40, drops: 1};
+            state = {connectivity_check_enabled: true, reachable_by_country: {日本: 2, 台湾: 1, "<extra>": 1},
+                     coverage_history: [record(10, 6), record(86401, 120), record(900, 3), record(-20, 100)],
+                     stable_leaders: [leader, {...leader,id: "two",success_pct: 100},
+                                      {...leader,id: "untested",checks: 1}]};
+            render();
+            assert.ok(!$("single_regions").innerHTML.includes("<extra>"));
+            $("coverage_toggle").onclick();
+            assert.equal($("coverage_toggle")["aria-expanded"], "true");
+            const map = $("coverage_map").innerHTML;
+            assert.ok(map.includes("已标注 2/3 地区") && map.includes("台湾 · 1 个连通出口"));
+            assert.ok(!map.includes("extra") && !map.includes("http"));
+            const trend = $("coverage_trend").innerHTML;
+            assert.ok(trend.includes("连通出口从 3 到 6") && trend.includes("+3"));
+            assert.ok(coverageTrend([record(1, 3)], true).includes("等待"));
+            const leaders = $("coverage_leaders").innerHTML;
+            assert.ok(leaders.indexOf('data-leader="one"') < leaders.indexOf('data-leader="two"'));
+            assert.ok(leaders.includes("40 ms") && !leaders.includes("untested"));
+            $("coverage_leaders").click({target: {closest: () => ({dataset: {leader: "one"}})}});
+            assert.equal($("search").value, "one");
+            state.connectivity_check_enabled = false;
+            render();
+            assert.equal($("single_option").disabled, true);
+            assert.ok($("single_filter").hidden && !$("coverage_off").hidden);
+            assert.ok($("coverage_map").innerHTML.includes("已关闭"));
+            assert.ok($("coverage_trend").innerHTML.includes("纯净出口从 5 到 8"));
+            assert.ok(!$("coverage_leaders").innerHTML.includes('data-leader'));
+            $("coverage_toggle").onclick();
+            assert.ok($("coverage_details").hidden);
         """)
 
     def test_active_retest_skips_batch_and_reports_purity_separately(self):

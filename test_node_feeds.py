@@ -385,6 +385,88 @@ class DirectoryTests(unittest.TestCase):
         self.assertEqual([(n["remote_port"], n["ping"]) for n in nodes], [(1081, 89)])
         self.assertIn("41.90.1.70|1081|socks5", seen)
 
+    def test_proxy_monster_snapshot_freshness_count_and_download_bound(self):
+        now = int(time.time())
+        snapshot = dict(updated_at=now, count=1, proxies=[{}])
+        fetch = Mock(return_value=snapshot)
+        self.assertEqual(feeds.json_directory("ProxyMonster", fetch), [{}])
+        fetch.assert_called_once_with(feeds.JSON_DIRECTORIES["ProxyMonster"][0],
+                                      timeout=15, max_bytes=8*1024*1024)
+        for change in (dict(updated_at=now-10801), dict(updated_at=now+600),
+                       dict(updated_at=str(now)), dict(count=True), dict(count=2),
+                       dict(count=0, proxies=[]), dict(proxies={})):
+            with self.subTest(change=change), self.assertRaises(ValueError):
+                feeds.json_directory("ProxyMonster", Mock(return_value=dict(snapshot, **change)))
+
+    def test_proxy_monster_requires_recent_checks_uptime_and_nontransparent_protocol(self):
+        now = int(time.time())
+        row = dict(ip="41.90.1.70", port=443, protocol="https", country="de", checks=2,
+                   checked_at=now-3600, uptime=50.0, latency_ms=83, anonymity=None)
+        rows = [row, dict(row, protocol="socks5", port=1080, anonymity="elite")]
+        bad = [dict(protocol="http"), dict(protocol="socks4"), dict(checked_at=now-10801),
+               dict(checked_at=now+600), dict(checked_at=str(now)), dict(uptime=49.99),
+               dict(uptime=101), dict(uptime=float("nan")), dict(uptime="75"), dict(checks=1),
+               dict(checks=2.5), dict(anonymity=" Transparent "), dict(latency_ms=True),
+               dict(ip="127.0.0.1"), dict(username="user"), dict(auth=True), dict(country="ZZ")]
+        rows.extend(dict(row, port=i, **change) for i, change in enumerate(bad, 2000))
+        nodes = self._directory("ProxyMonster", dict(updated_at=now, count=len(rows), proxies=rows))
+        self.assertCountEqual([(n["country"], n["proto"], n["ping"]) for n in nodes],
+                              [("德国", "socks5", 83), ("德国", "http", 83)])
+
+    def _feix_row(self):
+        return dict(proxy="41.90.1.70:1080", ptype="socks5", country="de", org="Local ISP",
+                    asn=8765, hosting=False, blocklisted=False, https=True, streak=2, latency=239,
+                    checked_at=self._utc(2), checks={k: {"state": "passed"}
+                                                    for k in ("basic", "confirm", "content", "https")})
+
+    def test_feix_requires_numeric_endpoint_and_preserves_auth_rejections(self):
+        row = self._feix_row()
+        fetch = Mock(return_value=[row])
+        self.assertEqual(feeds.json_directory("Feix", fetch), [dict(row, ip="41.90.1.70", port=1080)])
+        fetch.assert_called_once_with(feeds.JSON_DIRECTORIES["Feix"][0], timeout=15, max_bytes=16*1024*1024)
+        self.assertNotIn("ip", row)
+        bad = ["https://41.90.1.70:443", "user:pass@41.90.1.70:443", "41.90.1.70:443/path",
+               "example.com:443", "41.90.1.80:0", "41.90.1.80:65536", "41.90.1.80:12.1",
+               "999.9.9.9:89", "127.0.0.1:443", "[::1]:443", "10.0.0.1:3128", 5, None]
+        rows = [row, None, {}, dict(row, proxy="41.90.1.71:443", ptype="http"),
+                dict(row, proxy="41.90.1.72:443", password="secret")]
+        rows.extend(dict(row, proxy=endpoint, ip="41.90.1.73", port=1080) for endpoint in bad)
+        nodes = self._directory("Feix", rows)
+        self.assertCountEqual([(n["country_short"], n["proto"], n["remote_port"]) for n in nodes],
+                              [("DE", "socks5", 1080), ("DE", "http", 443)])
+
+    def test_feix_requires_all_checks_and_explicit_low_risk(self):
+        row = self._feix_row()
+        bad = [dict(checks=None), dict(checks=[]), dict(https=1), dict(https=False),
+               dict(hosting=True), dict(hosting=None), dict(hosting=0), dict(blocklisted=True),
+               dict(blocklisted=None), dict(streak=1), dict(streak=2.5), dict(latency=-1),
+               dict(checked_at=self._utc(4)), dict(checked_at=self._utc()[:-1]),
+               dict(ptype="socks4"), dict(org="Amazon AWS"), dict(country="ZZ")]
+        bad.extend(dict(checks={**row["checks"], name: {"state": "failed"}}) for name in row["checks"])
+        rows = [row] + [dict(row, proxy=f"41.90.1.70:{i}", **change) for i, change in enumerate(bad, 2000)]
+        nodes = self._directory("Feix", rows)
+        self.assertEqual([(n["owner"], n["asn"], n["ping"]) for n in nodes], [("Local ISP", "8765", 239)])
+
+    def test_new_json_directories_isolate_bad_metadata_and_share_host_deduplication(self):
+        now = int(time.time())
+        monster_row = dict(ip="41.90.1.70", port=1080, country="DE", protocol="socks5",
+                           checks=4, uptime=60, checked_at=now, latency_ms=98)
+        snapshot = dict(updated_at=now, count=1, proxies=[monster_row])
+        feix = self._feix_row()
+        def fetch(url, **kwargs):
+            if url == feeds.JSON_DIRECTORIES["ProxyMonster"][0]:
+                return snapshot
+            return [feix, dict(feix, proxy="41.90.1.71:1080", country="KE")]
+        with patch.object(m, "EXTRA_PROXY_SOURCES", ("proxymonster", "feix")), \
+             patch.object(m, "fetch_json_url", side_effect=fetch):
+            nodes, rejected = m.fetch_extra_candidates({}, set(), "DE")
+            self.assertEqual([n["upstream_source"] for n in nodes], ["ProxyMonster"])
+            self.assertEqual(rejected, {"Feix_duplicate": 1})
+            snapshot["count"] = 2
+            nodes, rejected = m.fetch_extra_candidates({}, set(), "DE")
+            self.assertEqual([n["upstream_source"] for n in nodes], ["Feix"])
+            self.assertEqual(rejected, {"ProxyMonster_fetch_error": 1})
+
     def test_proxyhealth_requires_matching_probe_and_low_risk_network(self):
         row = dict(host="41.90.1.70", port=1080, protocol="socks5", country="KE",
                    checkType="socks5_probe", supportsHttps=True, networkType="residential",

@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import csv
 import hashlib
+import ipaddress
 import json
 import re
 import time
@@ -34,6 +35,8 @@ JSON_DIRECTORIES = {
     "ProxyHealth": ("https://raw.githubusercontent.com/xyzs996/free-proxy-health-list/main/proxies/all/data.json", 16),
     "HProxy": ("https://raw.githubusercontent.com/hproxy-com/free-proxy-list/main/live.json", 6),
     "Proxmint": ("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json", 2),
+    "ProxyMonster": ("https://raw.githubusercontent.com/proxy-monster/free-proxy-list/main/all.json", 8),
+    "Feix": ("https://raw.githubusercontent.com/maximilianfeix/free-proxy-list/main/proxies.json", 16),
 }
 GEONODE = "https://proxylist.geonode.com/api/proxy-list"
 GEONODE_PAGE_SIZE = 500
@@ -288,9 +291,67 @@ def proxmint(row: dict, now: float) -> Proxy:
     return Proxy("socks5", row.get("country"), int(row.get("latencyMs") or 0), fresh=False)
 
 
+def proxy_monster(row: dict, now: float) -> Proxy:
+    protocol = row.get("protocol")
+    if protocol not in ("https", "socks5"):
+        raise ValueError("unsupported_protocol")
+    if type(row.get("checked_at")) is not int or not _recent(row["checked_at"], now, 3):
+        raise ValueError("stale")
+    uptime = row.get("uptime")
+    if (type(row.get("checks")) is not int or row["checks"] < 2
+            or type(uptime) not in (int, float) or not 50 <= uptime <= 100):
+        raise ValueError("low_uptime")
+    anonymity = row.get("anonymity")
+    if anonymity is not None and (not isinstance(anonymity, str) or anonymity.strip().casefold() == "transparent"):
+        raise ValueError("network_risk")
+    latency = row.get("latency_ms")
+    if type(latency) is not int or latency < 0:
+        raise ValueError("invalid_record")
+    return Proxy("http" if protocol == "https" else protocol, row.get("country"), latency,
+                 str(row.get("org") or ""), str(row.get("asn") or ""))
+
+
+def _feix_endpoint(row: Any) -> dict:
+    # Normalize the endpoint only. Preserve authentication flags for the
+    # shared checks and count malformed entries individually.
+    if not isinstance(row, dict) or not isinstance(row.get("proxy"), str):
+        return {}
+    endpoint = re.fullmatch(r"([0-9.]{7,15}):([0-9]{1,5})", row["proxy"])
+    if not endpoint or not 1 <= int(endpoint[2]) <= 65535:
+        return {}
+    try:
+        host = str(ipaddress.IPv4Address(endpoint[1]))
+    except ValueError:
+        return {}
+    return dict(row, ip=host, port=int(endpoint[2]))
+
+
+def feix(row: dict, now: float) -> Proxy:
+    protocol = row.get("ptype")
+    if protocol not in ("socks5", "http"):
+        raise ValueError("unsupported_protocol")
+    if not _recent_iso(row.get("checked_at"), now, 3):
+        raise ValueError("stale")
+    if row.get("hosting") is not False or row.get("blocklisted") is not False:
+        raise ValueError("network_risk")
+    if type(row.get("streak")) is not int or row["streak"] < 2:
+        raise ValueError("low_uptime")
+    checks = row.get("checks")
+    if (row.get("https") is not True or not isinstance(checks, dict) or not all(
+            isinstance(checks.get(k), dict) and checks[k].get("state") == "passed"
+            for k in ("basic", "confirm", "content", "https"))):
+        raise ValueError("unverified_https")
+    latency = row.get("latency")
+    if type(latency) is not int or latency < 0:
+        raise ValueError("invalid_record")
+    return Proxy(protocol, row.get("country"), latency, str(row.get("org") or ""),
+                 str(row.get("asn") or ""))
+
+
 PROXY_PARSERS = {
     "GeoNode": geonode, "FreshProxy": fresh_proxy, "PVLProxy": pvl_proxy, "IPLocate": iplocate,
     "Litport": litport, "ProxyHealth": proxy_health, "HProxy": hproxy, "Proxmint": proxmint,
+    "ProxyMonster": proxy_monster, "Feix": feix,
 }
 
 
@@ -305,6 +366,16 @@ def json_directory(source: str, fetch_json) -> list:
     url, max_mib = JSON_DIRECTORIES[source]
     data = fetch_json(url, timeout=15, max_bytes=max_mib * 1024 * 1024)
     now = time.time()
+    if source == "ProxyMonster":
+        if (not isinstance(data, dict) or type(data.get("updated_at")) is not int
+                or not _recent(data["updated_at"], now, 3)):
+            raise ValueError("Missing or stale ProxyMonster snapshot")
+        rows = public_rows(data, "proxies")
+        if type(data.get("count")) is not int or data["count"] != len(rows):
+            raise ValueError("Invalid ProxyMonster row count")
+        return rows
+    if source == "Feix":
+        return [_feix_endpoint(row) for row in public_rows(data)]
     if source == "Proxmint":
         if not isinstance(data, dict) or not _recent_iso(data.get("updatedAt"), now, 3):
             raise ValueError("Missing or stale Proxmint snapshot")

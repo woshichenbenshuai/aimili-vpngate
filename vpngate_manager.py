@@ -43,6 +43,7 @@ import vpn_utils
 import proxy_server
 import node_feeds
 import node_stability
+import coverage_metrics
 
 API_URL = "https://www.vpngate.net/api/iphone/"
 PUBLICVPNLIST_URL = os.environ.get("PUBLICVPNLIST_URL", "https://publicvpnlist.com/")
@@ -120,12 +121,12 @@ PROXYSCRAPE_URL = os.environ.get(
     "PROXYSCRAPE_URL",
     "https://api.proxyscrape.com/v4/free-proxy-list/get?request=display_proxies&proxy_format=protocolipport&format=json",
 )
-PROXYSCRAPE_LIMIT = int(os.environ.get("PROXYSCRAPE_LIMIT", "400"))
+PROXYSCRAPE_LIMIT = int(os.environ.get("PROXYSCRAPE_LIMIT", "800"))
 VPNGATE_SNAPSHOTS_ENABLED = os.environ.get("VPNGATE_SNAPSHOTS_ENABLED", "1").strip().lower() not in {
     "0", "false", "no", "off",
 }
 EXTRA_PROXY_SOURCES = tuple(
-    s.strip().casefold() for s in os.environ.get("EXTRA_PROXY_SOURCES", "GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint").split(",")
+    s.strip().casefold() for s in os.environ.get("EXTRA_PROXY_SOURCES", "GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix").split(",")
     if s.strip()
 )
 EXTRA_PROXY_LIMIT = int(os.environ.get("EXTRA_PROXY_LIMIT", "400"))
@@ -153,8 +154,14 @@ CHECK_INTERVAL_SECONDS = int(os.environ.get("CHECK_INTERVAL_SECONDS", "960"))
 PROBE_RECHECK_INTERVAL_SECONDS = int(
     os.environ.get("PROBE_RECHECK_INTERVAL_SECONDS", str(6 * 60 * 60))
 )
-TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "100"))
-TARGET_VALID_COUNTRIES = int(os.environ.get("TARGET_VALID_COUNTRIES", "50"))
+TARGET_VALID_NODES = int(os.environ.get("TARGET_VALID_NODES", "250"))
+TARGET_VALID_COUNTRIES = int(os.environ.get("TARGET_VALID_COUNTRIES", "65"))
+TARGET_REACHABLE_NODES = int(os.environ.get("TARGET_REACHABLE_NODES", "180"))
+TARGET_REDUNDANT_COUNTRIES = int(os.environ.get("TARGET_REDUNDANT_COUNTRIES", "40"))
+PRIORITY_COUNTRIES = tuple(dict.fromkeys(
+    code.strip().upper() for code in os.environ.get("PRIORITY_COUNTRIES", "TW,SG,DE,FR,NL").split(",")
+    if code.strip().upper() in vpn_utils.COUNTRY_CODES
+))
 NODE_RETENTION_SECONDS = int(os.environ.get("NODE_RETENTION_SECONDS", "86400"))
 MAX_SCAN_ROWS = int(os.environ.get("MAX_SCAN_ROWS", "1000"))
 OPENVPN_TEST_TIMEOUT_SECONDS = int(os.environ.get("OPENVPN_TEST_TIMEOUT_SECONDS", "35"))
@@ -204,7 +211,7 @@ SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha,VPNGate-AJX,VPNGate-Ezedin63,VPNGate-Aura",
+        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,ProxyMonster,Feix,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha,VPNGate-AJX,VPNGate-Ezedin63,VPNGate-Aura",
     ).split(",")
     if item.strip()
 )
@@ -492,6 +499,8 @@ def get_state() -> dict[str, Any]:
     state.setdefault("api_url", API_URL)
     state["target_valid_nodes"] = TARGET_VALID_NODES
     state["target_valid_countries"] = TARGET_VALID_COUNTRIES
+    state["target_reachable_nodes"] = TARGET_REACHABLE_NODES
+    state["target_redundant_countries"] = TARGET_REDUNDANT_COUNTRIES
     state.setdefault("publicvpnlist_url", PUBLICVPNLIST_URL)
     state.setdefault("publicvpnlist_data_url", PUBLICVPNLIST_DATA_URL)
     state.setdefault("publicvpnlist_limit", PUBLICVPNLIST_LIMIT)
@@ -565,6 +574,10 @@ def get_state() -> dict[str, Any]:
     nodes = cached_nodes()
     state["source_stats"] = source_stats(nodes)
     state.update(pool_stats(nodes))
+    now = time.time()
+    state["coverage_history"] = coverage_metrics.append_snapshot(
+        read_json(NODES_FILE.with_name("coverage_history.json"), []), state, now)
+    state["stable_leaders"] = stable_leaders(nodes, now)
     state["available_nodes"] = state["high_purity_nodes"]
     state["is_maintaining"] = maintenance_lock.locked()
     state["is_connecting"] = bool(is_connecting)
@@ -1184,7 +1197,8 @@ def proxy_entry_to_node(
     country_zh = country_display_name(cname) or country_display_name(cc) or cname or cc
     prefix = {"monosans": "MS", "proxyscrape": "PS", "proxifly": "PF",
               "geonode": "GN", "pvlproxy": "PVP", "freshproxy": "FP", "iplocate": "IPL",
-              "litport": "LP", "proxyhealth": "PH", "hproxy": "HP", "proxmint": "PM"}.get(source, "PRX")
+              "litport": "LP", "proxyhealth": "PH", "hproxy": "HP", "proxmint": "PM",
+              "proxymonster": "PMO", "feix": "FX"}.get(source, "PRX")
     node_id = safe_name("_".join([prefix, cc or "XX", host, str(port), normalized_scheme]))
     now = time.time()
     return {
@@ -1690,12 +1704,64 @@ def pool_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "reachable_nodes": len(reachable),
         "reachable_countries": len(connected),
         "reachable_by_country": dict(connected),
+        "single_exit_countries": sum(value == 1 for value in connected.values()),
+        "redundant_countries": sum(value >= 2 for value in connected.values()),
     }
+
+def save_coverage_snapshot(stats: dict[str, Any]) -> None:
+    path = NODES_FILE.with_name("coverage_history.json")
+    with lock:
+        rows = coverage_metrics.append_snapshot(read_json(path, []), stats, time.time())
+        write_json(path, rows)
+
+
+def coverage_loop() -> None:
+    while True:
+        try:
+            nodes = cached_nodes()
+            if nodes:
+                save_coverage_snapshot(pool_stats(nodes))
+        except OSError as exc:
+            print(f"[coverage] {exc}", flush=True)
+        time.sleep(coverage_metrics.BUCKET_SECONDS)
+
+
+def stable_leaders(nodes: list[dict], now: float) -> list[dict]:
+    ranked = []
+    for node in nodes:
+        if node.get("reachability_ok") is not True or not node_ready(node, now):
+            continue
+        stats = public_node(node, now)["stability"]
+        if stats["checks"] >= 3 and stats["successes"] * 2 >= stats["checks"]:
+            ranked.append((coverage_metrics.stability_rank(stats), node, stats))
+    leaders = []
+    seen = set()
+    for _, node, stats in sorted(ranked, key=lambda item: item[0]):
+        if node["exit_ip"] in seen:
+            continue
+        seen.add(node["exit_ip"])
+        leaders.append({"id": node["id"], "country": node.get("exit_country", ""), **stats})
+        if len(leaders) == 5:
+            break
+    return leaders
+
 
 def needs_refill(nodes: list[dict[str, Any]], *, check_reachability: bool = False) -> bool:
     stats = pool_stats(nodes)
-    metric = "reachable" if check_reachability and CONNECTIVITY_CHECK_ENABLED else "valid"
-    return stats[f"{metric}_nodes"] < TARGET_VALID_NODES or stats[f"{metric}_countries"] < TARGET_VALID_COUNTRIES
+    if stats["valid_nodes"] < TARGET_VALID_NODES or stats["valid_countries"] < TARGET_VALID_COUNTRIES:
+        return True
+    return bool(check_reachability and CONNECTIVITY_CHECK_ENABLED and (
+        stats["reachable_nodes"] < min(TARGET_VALID_NODES, TARGET_REACHABLE_NODES)
+        or stats["reachable_countries"] < TARGET_VALID_COUNTRIES
+        or stats["redundant_countries"] < min(TARGET_VALID_COUNTRIES, TARGET_REDUNDANT_COUNTRIES)
+    ))
+
+
+def needs_fast_refill(nodes: list[dict[str, Any]]) -> bool:
+    # Keep the emergency interval independent of the higher coverage goals.
+    stats = pool_stats(nodes)
+    return (stats["valid_nodes"] < min(100, TARGET_VALID_NODES)
+            or stats["valid_countries"] < min(50, TARGET_VALID_COUNTRIES))
 
 def finalize_probe_result(
     base: dict[str, Any],
@@ -2522,7 +2588,8 @@ def _extra_proxy_node(source: str, row: dict, now: float) -> dict:
 
 def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
                            country_filter: str | None = None,
-                           history: dict[str, dict] | None = None) -> tuple[list[dict], dict]:
+                           history: dict[str, dict] | None = None,
+                           priority_codes: tuple[str, ...] = ()) -> tuple[list[dict], dict]:
     """Fetch independently, then deduplicate in fixed order regardless of network timing."""
     sources = list(node_feeds.SNAPSHOTS) if VPNGATE_SNAPSHOTS_ENABLED else []
     if PROXY_POOL_ENABLED:
@@ -2537,11 +2604,15 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
     groups = defaultdict(list)
     rejected = Counter()
     pages = {"VPNGate-Grank": range(1, len(node_feeds.GRANK_PLATFORMS) + 1)}
+    priority = set()
     if not code:
         pages["GeoNode"] = range(1, 3)
+        if not country_filter and "GeoNode" in sources:
+            priority = {cc for cc in priority_codes[:5] if cc in vpn_utils.COUNTRY_CODES}
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
         jobs = [(source, page, executor.submit(_fetch_extra_rows, source, code, page))
                 for source in sources for page in pages.get(source, (1,))]
+        regional = [(cc, executor.submit(_fetch_extra_rows, "GeoNode", cc, 1)) for cc in sorted(priority)]
         for source, page, future in jobs:
             try:
                 rows = future.result()
@@ -2552,6 +2623,13 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
             except Exception as exc:
                 rejected[f"{source}_fetch_error"] += 1
                 log_to_json("WARNING", "Main", f"{source} directory failed: {exc}")
+        for cc, future in regional:
+            try:
+                groups["GeoNode"].extend(row for row in future.result()
+                                         if isinstance(row, dict) and row.get("country") == cc)
+            except Exception as exc:
+                rejected[f"GeoNode_{cc}_fetch_error"] += 1
+                log_to_json("WARNING", "Main", f"GeoNode {cc} directory failed: {exc}")
 
     now = time.time()
     nodes = []
@@ -2586,7 +2664,14 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
             observed.add(key)
             batch.append(node)
         if not snapshot and 0 < EXTRA_PROXY_LIMIT < len(batch):
-            batch = limit_proxy_candidates(batch, EXTRA_PROXY_LIMIT, history or {}, now)
+            quota = EXTRA_PROXY_LIMIT // 5 if source == "GeoNode" and priority else 0
+            preferred = []
+            if quota:
+                preferred = limit_proxy_candidates(
+                    [n for n in batch if n["country_short"] in priority], quota, history or {}, now)
+                used = {n["ip"] for n in preferred}
+                batch = [n for n in batch if n["ip"] not in used]
+            batch = preferred + limit_proxy_candidates(batch, EXTRA_PROXY_LIMIT - len(preferred), history or {}, now)
         seen_endpoints.update(node_endpoint_key(n) for n in batch)
         nodes.extend(batch)
         log_to_json("INFO", "Main", f"{source} returned {len(batch)} new candidate endpoints.")
@@ -2783,7 +2868,9 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
             print(f"[proxifly] source failed: {exc}", flush=True)
             log_to_json("WARNING", "Main", f"Proxifly source failed: {exc}")
 
-    extra_nodes, extra_rejected = fetch_extra_candidates(blacklist, seen_endpoints, country_filter, history)
+    counts = pool_stats(cached)["reachable_by_country" if CONNECTIVITY_CHECK_ENABLED else "valid_by_country"]
+    priority = tuple(cc for cc in PRIORITY_COUNTRIES if counts.get(country_display_name(cc), 0) < 2)
+    extra_nodes, extra_rejected = fetch_extra_candidates(blacklist, seen_endpoints, country_filter, history, priority)
     candidates.extend(extra_nodes)
     rejected.update(extra_rejected)
     if not candidates and vpngate_last_error is not None:
@@ -3074,16 +3161,14 @@ def node_rank_key(n: dict[str, Any]) -> tuple:
     native_rank = 0 if n.get("ippure_is_broadcast") is False else 1 if n.get("ippure_is_broadcast") is None else 2
     stability_tier = min(5, max(0, parse_int(n.get("probe_successes"))))
     recent = node_stability.summary(n, time.time())
-    # A single success provides less evidence than repeated successes.
-    reliability = (recent["successes"] + 1) / (recent["checks"] + 2)
+    stability = coverage_metrics.stability_rank(recent)
     eff_latency = (recent["median_ms"] or parse_int(n.get("reachability_ms"))
                    or parse_int(n.get("latency_ms")) or 999999)
     return (
         reach_rank,
         -parse_int(n.get("purity_score")),
         native_rank,
-        recent["drops"],
-        -reliability,
+        *stability,
         -stability_tier,
         source_priority(n),
         parse_int(n.get("sessions")),
@@ -3786,7 +3871,8 @@ def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
     pure = Counter(verified_exits(nodes, now).values())
     reached = [n for n in nodes if node_ready(n, now)
                and (not CONNECTIVITY_CHECK_ENABLED or n.get("reachability_ok") is True)]
-    coverage = Counter(verified_exits(reached, now).values())
+    reached_exits = verified_exits(reached, now)
+    coverage = Counter(reached_exits.values())
 
     def host_key(node: dict[str, Any]) -> str:
         return node.get("ip") or node.get("remote_host") or node["id"]
@@ -3814,10 +3900,14 @@ def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
             if host_key(node) not in reserved_hosts:
                 renewals.append(node)
                 reserved_hosts.add(host_key(node))
+    # Another protocol for a proven host or a known identical exit does not
+    # give the region an independent backup. Keep the renewal selected above.
+    reserved_hosts.update(host_key(n) for n in reached)
     pool = {}
     for node in nodes:
         host = host_key(node)
-        if host in reserved_hosts or hard_candidate_reject_reason(node):
+        if (host in reserved_hosts or host in reached_exits or node.get("exit_ip") in reached_exits
+                or hard_candidate_reject_reason(node)):
             continue
         if country_filter and not country_matches(country_filter, node_country(node)):
             continue
@@ -3830,8 +3920,40 @@ def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
         # Don't spend a batch on multiple ports/protocols for the same host.
         if host not in pool or key < probe_schedule_key(pool[host], now):
             pool[host] = node
-    return renewals + balanced_slice(list(pool.values()), limit - len(renewals), coverage, now,
-                                     pure if CONNECTIVITY_CHECK_ENABLED else None)
+    counts = coverage.copy()
+    pure_counts = pure if CONNECTIVITY_CHECK_ENABLED else None
+    picked = list(renewals)
+
+    def take(group: list[dict], slots: int) -> None:
+        if slots <= 0:
+            return
+        batch = balanced_slice(group, slots, counts, now, pure_counts)
+        for item in batch:
+            del pool[host_key(item)]
+            counts[node_country(item)] += 1
+        picked.extend(batch)
+
+    # Preserve the existing behavior for small, unlimited and regional runs.
+    if not country_filter and limit >= 20 and CONNECTIVITY_CHECK_ENABLED:
+        priority = {country_display_name(code) for code in PRIORITY_COUNTRIES}
+        take([n for n in pool.values() if node_country(n) in priority
+              and coverage[node_country(n)] < 2], limit // 8)
+        # Dedicate room to finding an independent second exit. One pass per
+        # country precedes additional attempts for the same country.
+        if sum(v > 1 for v in coverage.values()) < TARGET_REDUNDANT_COUNTRIES:
+            backups = [n for n in pool.values() if coverage[node_country(n)] == 1]
+            take(backups, 3 * limit // 8)
+        # Keep healthy regions productive too. These are claims from the
+        # upstream VPN directory, never local evidence of a working exit.
+        if len(reached_exits) < TARGET_REACHABLE_NODES:
+            volunteers = [n for n in pool.values() if n.get("source") == "vpngate_pool"
+                          and n.get("upstream_fresh") and parse_int(n.get("upstream_successes_7d")) >= 2
+                          and not n.get("last_probe_at")]
+            missing = {node_country(n) for n in pool.values() if node_country(n) and not counts[node_country(n)]}
+            take(volunteers, min(limit // 5, limit - len(picked) - len(missing)))
+    if limit <= 0 or len(picked) < limit:
+        picked.extend(balanced_slice(list(pool.values()), limit - len(picked), counts, now, pure_counts))
+    return picked
 
 
 def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
@@ -4020,6 +4142,7 @@ def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None
             break
 
     stats = pool_stats(cached_nodes())
+    save_coverage_snapshot(stats)
     message = (f"{country_filter or '全部地区'}本轮检测 {tested} 个节点，"
                f"全池 {stats['valid_nodes']} 个独立纯净出口，覆盖 {stats['valid_countries']} 个地区")
     if CONNECTIVITY_CHECK_ENABLED:
@@ -4094,7 +4217,7 @@ def collector_loop() -> None:
             last_fetch = read_json(STATE_FILE, {}).get("last_full_fetch_at", 0)
             refresh = time.time() - last_fetch >= FETCH_INTERVAL_SECONDS or not cached_nodes()
             maintain_valid_nodes(refresh=refresh)
-            if needs_refill(cached_nodes()):
+            if needs_fast_refill(cached_nodes()):
                 delay = min(delay, REFILL_INTERVAL_SECONDS)
         except Exception as exc:
             set_state(last_check_at=time.time(), last_check_message=f"check error: {exc}")
@@ -4784,6 +4907,59 @@ INDEX_HTML = r"""<!doctype html>
     .spin { animation: spin 1s linear infinite; }
 
     /* Source Chips */
+    .coverage {
+      margin: 0 0 14px;
+      padding: 10px 14px;
+      border: 1px solid var(--border);
+      border-radius: var(--radius-md);
+      background: var(--bg-surface);
+      font-size: 12px;
+      font-variant-numeric: tabular-nums;
+    }
+    .coverage [hidden] { display: none; }
+    .coverage-bar, .coverage-risks, .coverage-legend {
+      display: flex; align-items: center; gap: 10px;
+    }
+    .coverage-bar > * { flex-shrink: 0; }
+    .coverage-risks {
+      flex: 1 1 auto; min-width: 0; gap: 5px; overflow-x: auto; scrollbar-width: thin;
+    }
+    .coverage-bar button { min-height: 32px; font-size: 12px; padding: 0 10px; }
+    .coverage button.region-link {
+      padding: 0 7px; height: 27px; min-height: 27px; color: #cbd5e1;
+      border-color: transparent; border-radius: 6px;
+    }
+    .coverage .single { color: #fbbf24; }
+    .coverage .backed { color: #34d399; }
+    #single_filter[aria-pressed="true"] { background: var(--amber-soft); border-color: #e5a321; }
+    #coverage_toggle { margin-left: auto; }
+    #coverage_toggle::after { content: "⌄"; font-size: 15px; margin-top: -4px; }
+    #coverage_toggle[aria-expanded="true"]::after { transform: rotate(180deg); margin-top: 3px; }
+    .coverage-grid {
+      display: grid; grid-template-columns: 1.05fr 1fr 1.2fr;
+      margin-top: 10px; padding: 14px 0 4px; border-top: 1px solid var(--border);
+    }
+    .coverage-grid > section { min-width: 0; padding: 0 16px; }
+    .coverage-grid > section:first-child { padding-left: 0; }
+    .coverage-grid > section:last-child { padding-right: 0; }
+    .coverage-grid > section + section { border-left: 1px solid var(--border); }
+    .coverage h3 { font-size: 13px; margin: 0 0 10px; }
+    .coverage-note, .coverage-legend { color: var(--text-secondary); font-size: 11.5px; line-height: 1.5; }
+    .coverage-legend { flex-wrap: wrap; gap: 4px 10px; }
+    .coverage-map { width: 100%; height: 144px; display: block; }
+    .trend-row, .rank-row {
+      display: grid; align-items: center; gap: 8px; white-space: nowrap; min-width: 0;
+    }
+    .trend-row { grid-template-columns: 66px 1fr 38px 40px; min-height: 42px; text-align: right; }
+    .trend-row svg { width: 100%; height: 32px; }
+    .rank-row { grid-template-columns: minmax(65px,1fr) 46px 50px 65px 40px; height: 28px; text-align: right; }
+    .rank-row > :first-child, .trend-row > :first-child { text-align: left; }
+    .rank-row button {
+      display: block; width: 100%; overflow: hidden; text-overflow: ellipsis; color: #c7d2fe;
+      border: none; background: none; padding: 0; height: 100%; font-size: inherit;
+    }
+    .rank-row + .rank-row { border-top: 1px solid var(--border); }
+
     .source-bar {
       display: flex;
       align-items: center;
@@ -4877,7 +5053,7 @@ INDEX_HTML = r"""<!doctype html>
       box-shadow: 0 0 0 3px rgba(99, 102, 241, 0.2);
     }
 
-    #pool_filter { width: 170px; }
+    #pool_filter { width: 190px; }
     #transport_filter { width: 155px; }
     #country_filter { width: 190px; }
     #page_size { width: 92px; }
@@ -5173,6 +5349,12 @@ INDEX_HTML = r"""<!doctype html>
 
     @media (max-width: 1100px) {
       .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .coverage-grid { grid-template-columns: 1fr 1fr; row-gap: 16px; }
+      .coverage-grid > section:nth-child(2) { padding-right: 0; }
+      .coverage-grid > section:last-child { grid-column: 1 / -1; border-left: none; padding-left: 0; }
+      .coverage-bar { flex-wrap: wrap; }
+      .coverage-risks { order: 1; flex-basis: 100%; }
+      .coverage-risks:empty { display: none; }
     }
     @media (max-width: 680px) {
       .topbar-inner, main { padding-left: 16px; padding-right: 16px; }
@@ -5182,6 +5364,16 @@ INDEX_HTML = r"""<!doctype html>
       #pool_filter, #transport_filter, #country_filter, #search, #page_size { width: 100%; flex: none; }
       .active-actions { width: 100%; }
       .active-actions button { flex: 1; }
+      .brand-text { min-width: 0; }
+      .coverage { padding: 10px; }
+      .coverage-grid { grid-template-columns: minmax(0, 1fr); }
+      .coverage-grid > section, .coverage-grid > section + section { padding: 0; border-left: none; }
+      .coverage-bar { gap: 8px; }
+      .coverage-bar > strong { width: 100%; }
+      #coverage_toggle { order: 2; width: 100%; }
+      .rank-row { grid-template-columns: minmax(46px,1fr) 42px 43px 60px 32px; gap: 5px; }
+      .trend-row { gap: 5px; }
+      .source-bar { overflow-x: auto; flex-wrap: nowrap; scrollbar-width: thin; }
     }
   </style>
 </head>
@@ -5286,6 +5478,25 @@ INDEX_HTML = r"""<!doctype html>
   <!-- Active Node Hero -->
   <section id="active_node_card"></section>
 
+  <section class="coverage" aria-label="全池连通地区覆盖">
+    <div class="coverage-bar">
+      <strong>连通地区</strong>
+      <span class="coverage-note" id="coverage_off" hidden>连通检测已关闭</span>
+      <button type="button" id="single_filter" class="single" aria-pressed="false" title="筛选只有一个连通出口的地区">
+        单出口 <b id="single_count">—</b> 个地区
+      </button>
+      <span class="backed" id="backup_metric" title="至少两个独立连通出口">有备用 <b id="backup_count">—</b> 个地区</span>
+      <div id="single_regions" class="coverage-risks" aria-label="仅一个连通出口的地区"></div>
+      <button id="coverage_toggle" type="button" aria-expanded="false" aria-controls="coverage_details">地区地图 · 24 小时趋势 · 稳定排行</button>
+    </div>
+    <div class="coverage-grid" id="coverage_details" hidden>
+      <section><h3>地区分布 <span class="coverage-note">近似位置</span></h3><div id="coverage_map"></div></section>
+      <section><h3>近 24 小时变化</h3><div id="coverage_trend"></div></section>
+      <section><h3>稳定节点排行 <span class="coverage-note">近 24 小时至少检测 3 次</span></h3>
+        <div id="coverage_leaders"></div></section>
+    </div>
+  </section>
+
   <!-- Source Filter Chips -->
   <section id="source_chips" class="source-bar" aria-label="按上游来源筛选"></section>
 
@@ -5294,6 +5505,7 @@ INDEX_HTML = r"""<!doctype html>
     <select id="pool_filter" aria-label="节点范围">
       <option value="">全部节点</option>
       <option value="reachable">仅看连通出口（去重）</option>
+      <option value="single" id="single_option">仅看单出口地区（去重）</option>
       <option value="verified">仅看纯净出口（去重）</option>
       <option value="available">仅看可用节点</option>
       <option value="not_checked">仅看待检测</option>
@@ -5568,16 +5780,134 @@ function stabilityHtml(n) {
   </div>`;
 }
 
+// Approximate regional reference points [longitude, latitude]. Never infer
+// a point from the advertised server location or geolocate an individual IP.
+const regionPoints = {
+  日本:[138,36], 韩国:[128,36], 台湾:[121,23.7], 香港:[114.2,22.3], 澳门:[113.55,22.2], 中国:[104,35],
+  越南:[107,16], 泰国:[101,15], 老挝:[103,19], 柬埔寨:[105,12.5], 缅甸:[96,21],
+  马来西亚:[102,4], 新加坡:[103.8,1.35], 印度尼西亚:[115,-3], 菲律宾:[122,13], 文莱:[114.6,4.5],
+  印度:[79,22], 斯里兰卡:[81,7.5], 巴基斯坦:[69,30], 孟加拉国:[90,24], 尼泊尔:[84,28],
+  蒙古:[103,46], 俄罗斯:[99,61], 哈萨克斯坦:[67,48], 吉尔吉斯斯坦:[75,41], 乌兹别克斯坦:[64,41],
+  塔吉克斯坦:[71,39], 阿富汗:[66,34], 伊朗:[54,32], 伊拉克:[44,33], 土耳其:[35,39],
+  格鲁吉亚:[43.5,42], 亚美尼亚:[45,40], 阿塞拜疆:[47.5,40.5], 以色列:[34.9,31.5],
+  阿联酋:[54,24], 科威特:[47.5,29.4], 沙特阿拉伯:[45,24], 卡塔尔:[51,25.4], 约旦:[36.5,31],
+  巴林:[50.6,26], 阿曼:[57,21], 黎巴嫩:[35.8,33.9], 塞浦路斯:[33,35],
+  也门:[47.5,15.5], 叙利亚:[38,35], 巴勒斯坦:[35.2,31.9], 尼日尔:[9.4,17.6],
+  冰岛:[-19,65], 爱尔兰:[-8,53], 英国:[-2,54], 法国:[2,46.5], 西班牙:[-4,40],
+  葡萄牙:[-8,39.6], 意大利:[12.5,42.5], 德国:[10,51], 奥地利:[14,47.5], 瑞士:[8.2,46.8],
+  荷兰:[5.4,52.2], 比利时:[4.6,50.5], 卢森堡:[6.1,49.8], 丹麦:[10,56], 波兰:[19,52],
+  挪威:[10,62], 芬兰:[26,64], 瑞典:[16,62], 爱沙尼亚:[25,58.6], 立陶宛:[24,55.3],
+  拉脱维亚:[25,57], 乌克兰:[31,49], 白俄罗斯:[28,53.5], 摩尔多瓦:[28.5,47], 捷克:[15.5,49.8],
+  希腊:[22,39], 斯洛伐克:[19.5,48.7], 匈牙利:[19.4,47.2], 罗马尼亚:[25,46], 保加利亚:[25,43],
+  塞尔维亚:[21,44], 克罗地亚:[15.7,45.4], 斯洛文尼亚:[14.9,46], 北马其顿:[21.7,41.6],
+  波黑:[17.8,44], 阿尔巴尼亚:[20,41], 黑山:[19.3,42.8], 马耳他:[14.4,35.9],
+  加拿大:[-106,56], 美国:[-98,39], 墨西哥:[-102,23], 巴拿马:[-80,8.5], 哥斯达黎加:[-84,10],
+  危地马拉:[-90.3,15.5], 洪都拉斯:[-86.5,15], 尼加拉瓜:[-85,13], 萨尔瓦多:[-89,13.8],
+  古巴:[-79,22], 多米尼加:[-70.2,19], 牙买加:[-77.3,18], 波多黎各:[-66.5,18.2],
+  委内瑞拉:[-66,8], 哥伦比亚:[-73,4], 厄瓜多尔:[-78.5,-1.5], 秘鲁:[-75,-10],
+  玻利维亚:[-65,-17], 巴西:[-53,-10], 巴拉圭:[-58,-23], 阿根廷:[-64,-35],
+  乌拉圭:[-56,-33], 智利:[-71,-32], 澳大利亚:[134,-25], 新西兰:[172,-42],
+  巴布亚新几内亚:[145,-6.5], 斐济:[178,-18], 关岛:[144.8,13.5],
+  摩洛哥:[-6,32], 埃及:[30,27], 阿尔及利亚:[3,28], 突尼斯:[9,34], 利比亚:[17,27],
+  塞内加尔:[-14,14.5], 马里:[-4,17], 科特迪瓦:[-5.5,7.5], 加纳:[-1,8], 尼日利亚:[8,9.5],
+  喀麦隆:[12,6], 埃塞俄比亚:[40,9], 肯尼亚:[38,0], 乌干达:[32,1], 坦桑尼亚:[35,-6],
+  卢旺达:[29.9,-2], "刚果(金)":[24,-3], "刚果(布)":[15,-1], 安哥拉:[18,-12],
+  赞比亚:[28,-14], 津巴布韦:[30,-19], 莫桑比克:[35,-18], 南非:[24,-29],
+  博茨瓦纳:[24,-22], 纳米比亚:[17,-22], 马达加斯加:[47,-19], 毛里求斯:[57.5,-20.3]
+};
+
+function coverageMap(entries) {
+  const point = ([lon, lat]) => `cx="${180 + lon}" cy="${80 - lat}"`;
+  const dots = entries.filter(([name]) => Array.isArray(regionPoints[name])).map(([name, count]) =>
+    `<circle ${point(regionPoints[name])} r="2.8" stroke="#0f172a" stroke-width=".7"
+       fill="${count === 1 ? "#fbbf24" : "#34d399"}"><title>${esc(name)} · ${count} 个连通出口</title></circle>`);
+  const reference = Object.values(regionPoints).map(p => `<circle ${point(p)} r="1.2"/>`).join("");
+  return `<svg class="coverage-map" viewBox="0 0 360 146" role="img" aria-label="连通地区近似位置图">
+    <rect width="360" height="146" rx="8" fill="#0b1427"/>
+    <path d="M0 20H360M0 50H360M0 80H360M0 110H360M0 140H360M60 0V146M120 0V146M180 0V146M240 0V146M300 0V146"
+          fill="none" stroke="#22304a" stroke-width=".7"/>
+    <g fill="#52627b">${reference}</g>${dots.join("")}
+    <g fill="#94a3b8" font-size="9"><text x="12" y="40">北美</text><text x="65" y="106">南美</text>
+      <text x="145" y="26">欧洲</text><text x="155" y="91">非洲</text><text x="258" y="14">亚洲</text>
+      <text x="300" y="137">大洋洲</text></g>
+    </svg><div class="coverage-legend"><span class="single">● 单出口</span><span class="backed">● 有备用</span>
+      <span>灰点为参考位置 · 已标注 ${dots.length}/${entries.length} 地区</span></div>`;
+}
+
+function coverageTrend(history, enabled) {
+  const fields = enabled
+    ? [["reachable_nodes", "连通出口"], ["reachable_countries", "连通地区"], ["redundant_countries", "有备用地区"]]
+    : [["valid_nodes", "纯净出口"], ["valid_countries", "纯净地区"]];
+  const now = Date.now() / 1000;
+  const rows = (Array.isArray(history) ? history : []).filter(r => r && Number.isFinite(r.at)
+    && now - 86400 < r.at && r.at <= now && fields.every(([key]) => Number.isFinite(r[key]) && r[key] >= 0))
+    .sort((a, b) => a.at - b.at);
+  const first = rows[0], last = rows[rows.length - 1];
+  if (rows.length < 2 || first.at === last.at) {
+    return '<span class="coverage-note">等待至少两个时点的覆盖记录</span>';
+  }
+  const stamp = ts => {
+    const d = new Date(ts * 1000);
+    return `${d.getMonth() + 1}/${d.getDate()} ${fmtTime(ts).slice(0, 5)}`;
+  };
+  return fields.map(([key, label], index) => {
+    const high = Math.max(1, ...rows.map(r => r[key]));
+    const delta = last[key] - first[key];
+    const points = rows.map(r => {
+      const x = 2 + 196 * (r.at - first.at) / (last.at - first.at);
+      return `${x.toFixed(1)},${(29 - 26 * r[key] / high).toFixed(1)}`;
+    });
+    return `<div class="trend-row"><span>${label}</span>
+      <svg viewBox="0 0 200 32" preserveAspectRatio="none" role="img" aria-label="${label}从 ${first[key]} 到 ${last[key]}">
+        <path d="M0 30H200" stroke="#334155"/>
+        <polyline fill="none" stroke="${["#7dd3fc","#a5b4fc","#34d399"][index]}" stroke-width="2"
+          vector-effect="non-scaling-stroke" points="${points.join(" ")}"/>
+      </svg><b>${last[key]}</b><span class="${delta < 0 ? "single" : delta > 0 ? "backed" : "coverage-note"}">${delta > 0 ? "+" : ""}${delta}</span></div>`;
+  }).join("") + `<div class="coverage-note">${stamp(first.at)} → ${stamp(last.at)} · 末值与净变化</div>`;
+}
+
+function stableLeaders(leaders) {
+  const top = (Array.isArray(leaders) ? leaders : []).filter(n => n && n.id && n.checks >= 3).slice(0, 5);
+  if (!top.length) return '<span class="coverage-note">暂无满足检测次数的连通节点</span>';
+  return '<div class="rank-row coverage-note"><span>地区 / 节点</span><span>成功率</span><span>检测</span><span>中位延迟</span><span>掉线</span></div>'
+    + top.map((n, i) => `<div class="rank-row">
+      <button type="button" data-leader="${esc(n.id)}" title="查看节点 ${esc(n.id)}">${i + 1}. ${esc(n.country || "未知")} · ${esc(n.id)}</button>
+      <span>${Number.isFinite(n.success_pct) ? n.success_pct + "%" : "—"}</span><span>${esc(n.checks)}</span>
+      <span>${Number.isFinite(n.median_ms) && n.median_ms > 0 ? n.median_ms + " ms" : "—"}</span>
+      <span>${esc(n.drops)}</span></div>`).join("");
+}
+
+function renderCoverage() {
+  const enabled = state.connectivity_check_enabled !== false;
+  const entries = Object.entries(state.reachable_by_country || {}).filter(([name, count]) => name && Number.isInteger(count) && count > 0);
+  const single = entries.filter(([, count]) => count === 1).map(([c]) => c).sort((a, b) => a.localeCompare(b, "zh-CN"));
+  const selected = $("pool_filter").value === "single";
+  $("single_option").disabled = !enabled;
+  $("coverage_off").hidden = enabled;
+  $("single_filter").hidden = $("backup_metric").hidden = !enabled;
+  $("single_filter").setAttribute("aria-pressed", String(selected));
+  $("single_count").textContent = Number.isInteger(state.single_exit_countries) ? state.single_exit_countries : single.length;
+  $("backup_count").textContent = Number.isInteger(state.redundant_countries) ? state.redundant_countries : entries.length - single.length;
+  const links = enabled ? single.map(c => `<button type="button" class="region-link" data-region="${esc(c)}">${esc(c)}</button>`).join("") : "";
+  if ($("single_regions").innerHTML !== links) $("single_regions").innerHTML = links;
+  if ($("coverage_details").hidden) return;
+  const disabled = '<span class="coverage-note">连通检测已关闭</span>';
+  $("coverage_map").innerHTML = enabled ? coverageMap(entries) : disabled;
+  $("coverage_trend").innerHTML = coverageTrend(state.coverage_history, enabled);
+  $("coverage_leaders").innerHTML = enabled ? stableLeaders(state.stable_leaders) : disabled;
+}
+
 function updateCountryFilter() {
   const select = $("country_filter");
   const prev = select.value;
   const counts = state.valid_by_country || {};
   const reached = state.reachable_by_country || {};
-  const countries = [...new Set([...sourceCountryOptions, ...nodes.map(nodeCountry)].filter(Boolean))];
-  countries.sort((a, b) => (state.connectivity_check_enabled && (reached[b] || 0) - (reached[a] || 0))
+  const countries = [...new Set([...sourceCountryOptions, ...nodes.map(nodeCountry), ...Object.keys(reached)].filter(Boolean))];
+  const single = c => state.connectivity_check_enabled && reached[c] === 1 ? 1 : 0;
+  countries.sort((a, b) => single(b) - single(a) || (state.connectivity_check_enabled && (reached[b] || 0) - (reached[a] || 0))
     || (counts[b] || 0) - (counts[a] || 0) || a.localeCompare(b, "zh-CN"));
   select.innerHTML = `<option value="">全部地区（${countries.length}）</option>` + countries.map(c => {
-    const cnt = counts[c] ? ` · ${Number(counts[c])} 纯净` +
+    const cnt = single(c) ? " · 单出口" : counts[c] ? ` · ${Number(counts[c])} 纯净` +
       (state.connectivity_check_enabled ? ` · ${Number(reached[c] || 0)} 连通` : "") : "";
     return `<option value="${esc(c)}">${esc(c)}${cnt}</option>`;
   }).join("");
@@ -5626,8 +5956,10 @@ function getFilteredNodes() {
       const nt = n.transport === "proxy" ? "proxy" : "openvpn";
       if (nt !== transport) return false;
     }
-    if (poolMode === "reachable" || poolMode === "verified") {
-      const eligible = poolMode === "reachable" ? n.reachable === true : n.ready;
+    if (poolMode === "single" || poolMode === "reachable" || poolMode === "verified") {
+      if (poolMode === "single" && (state.connectivity_check_enabled === false
+          || !n.exit_country || (state.reachable_by_country || {})[n.exit_country] !== 1)) return false;
+      const eligible = poolMode === "verified" ? n.ready : n.reachable === true;
       if (!eligible || !n.exit_ip || seenExit.has(n.exit_ip)) return false;
     } else if (poolMode === "available") {
       if (!availableNode(n)) return false;
@@ -5657,9 +5989,9 @@ function stableSortNodes() {
 
 function renderKPIs(activeNode) {
   const validNodes = Number(state.valid_nodes || 0);
-  const targetNodes = Math.max(1, Number(state.target_valid_nodes || 100));
+  const targetNodes = Math.max(1, Number(state.target_valid_nodes || 250));
   const validCountries = Number(state.valid_countries || 0);
-  const targetCountries = Math.max(1, Number(state.target_valid_countries || 50));
+  const targetCountries = Math.max(1, Number(state.target_valid_countries || 65));
   const catalogCountries = new Set(nodes.map(nodeCountry).filter(Boolean)).size;
 
   $("kpi_valid_nodes").textContent = validNodes;
@@ -5837,6 +6169,7 @@ function render() {
   renderHeaderState(activeNode);
   renderKPIs(activeNode);
   renderActiveCard(activeNode);
+  renderCoverage();
   renderSourceChips();
 
   const shown = getFilteredNodes();
@@ -5849,7 +6182,7 @@ function render() {
   currentPageNodes = shown.slice(startIdx, endIdx);
 
   if (currentPageNodes.length === 0) {
-    const empty = $("pool_filter").value === "reachable" && state.connectivity_check_enabled === false
+    const empty = ["single", "reachable"].includes($("pool_filter").value) && state.connectivity_check_enabled === false
       ? "连通检测已关闭，当前筛选条件下没有已验证连通的出口。"
       : "没有符合当前筛选条件的节点，可清空筛选或点击右上角「立即补齐」。";
     $("rows").innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-secondary); padding: 44px 16px;">${empty}</td></tr>`;
@@ -6149,6 +6482,36 @@ $("btn_force_refresh").onclick = () => {
 };
 
 $("search").oninput = () => { currentPage = 1; render(); };
+$("coverage_toggle").onclick = () => {
+  const panel = $("coverage_details");
+  panel.hidden = !panel.hidden;
+  $("coverage_toggle").setAttribute("aria-expanded", String(!panel.hidden));
+  renderCoverage();
+};
+$("single_filter").onclick = () => {
+  if (state.connectivity_check_enabled === false) return;
+  $("pool_filter").value = $("pool_filter").value === "single" ? "" : "single";
+  currentPage = 1;
+  render();
+};
+$("single_regions").addEventListener("click", e => {
+  const button = e.target.closest("[data-region]");
+  if (!button) return;
+  $("country_filter").value = button.dataset.region;
+  $("pool_filter").value = "single";
+  currentPage = 1;
+  render();
+});
+$("coverage_leaders").addEventListener("click", e => {
+  const button = e.target.closest("[data-leader]");
+  if (!button) return;
+  selectedSource = "";
+  $("pool_filter").value = $("country_filter").value = $("transport_filter").value = "";
+  $("search").value = button.dataset.leader;
+  currentPage = 1;
+  render();
+  $("search").focus();
+});
 $("pool_filter").onchange = () => { currentPage = 1; render(); };
 $("transport_filter").onchange = () => { currentPage = 1; render(); };
 $("page_size").onchange = () => { pageSize = Number($("page_size").value) || 15; currentPage = 1; render(); };
@@ -6946,6 +7309,7 @@ def main() -> None:
         print("[警告] 代理网关启动超时，继续执行脚本...", flush=True)
 
     threading.Thread(target=collector_loop, daemon=True).start()
+    threading.Thread(target=coverage_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
     
