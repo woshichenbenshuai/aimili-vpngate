@@ -24,6 +24,7 @@ PROGRAM = Path("/usr/local/lib/aimilivpn-socks5.py")
 CONFIG = Path("/etc/aimilivpn-socks5.json")
 LOOPBACK = "127.0.0.1"
 MAX_CLIENTS = 128
+SHARED_BACKEND_PORT = 18446
 
 
 def verifier(user: bytes, password: bytes) -> str:
@@ -90,7 +91,7 @@ async def forward(reader, writer, gateway_port: int, expected: str) -> None:
         await asyncio.gather(*tasks, return_exceptions=True)
 
 
-async def serve(port: int, gateway_port: int, expected: str) -> None:
+async def serve(port: int, gateway_port: int, expected: str, bind: str = "0.0.0.0") -> None:
     active = 0
 
     async def accept(reader, writer):
@@ -104,14 +105,19 @@ async def serve(port: int, gateway_port: int, expected: str) -> None:
         finally:
             active -= 1
 
-    async with await asyncio.start_server(accept, "0.0.0.0", port) as server:
+    async with await asyncio.start_server(accept, bind, port) as server:
         await server.serve_forever()
 
 
 def link(config: dict, host: str = "") -> str:
     user = quote(config["username"], safe="")
     password = quote(config["password"], safe="")
-    return f"socks5://{user}:{password}@{host or config['host']}:{config['port']}"
+    port = 443 if config.get("shared_443") and not host else config['port']
+    return f"socks5://{user}:{password}@{host or config['host']}:{port}"
+
+
+def listen_host(config: dict) -> str:
+    return LOOPBACK if config.get("shared_443") else "0.0.0.0"
 
 
 def public_host(value: str) -> str:
@@ -141,7 +147,7 @@ Description=AimiliVPN authenticated SOCKS5 entry
 After=network.target
 
 [Service]
-ExecStart=/usr/bin/python3 -I {PROGRAM} serve {int(config['port'])} {int(config['gateway_port'])} {expected}
+ExecStart=/usr/bin/python3 -I {PROGRAM} serve {int(config['port'])} {int(config['gateway_port'])} {expected} {listen_host(config)}
 DynamicUser=yes
 NoNewPrivileges=yes
 ProtectSystem=strict
@@ -233,14 +239,20 @@ def manage(args) -> None:
     if args.action != "enable" and not config:
         raise RuntimeError("请先运行 python3 socks5_link.py enable")
     if args.action == "enable":
-        port = args.port if args.port is not None else config.get("port", 8318)
+        if getattr(args, "shared_443", False) or config.get("shared_443"):
+            if args.port is not None:
+                raise ValueError("共享 443 模式使用固定回环端口，请省略 --port")
+            config["shared_443"] = True
+            port = SHARED_BACKEND_PORT
+        else:
+            port = args.port if args.port is not None else config.get("port", 8318)
         gateway = args.gateway_port if args.gateway_port is not None else config.get("gateway_port", 8317)
         if not 1024 <= port <= 65535 or not 1 <= gateway <= 65535 or port == gateway:
             raise ValueError("远程端口须在 1024 到 65535 之间，且不能与本机网关端口相同")
         check_gateway(gateway)
         if port != config.get("port"):
             with socket.socket() as probe:
-                probe.bind(("0.0.0.0", port))
+                probe.bind((listen_host(config), port))
         config.update(host=public_host(args.host or config.get("host", "")),
                       port=port, gateway_port=gateway)
     if args.action != "show":
@@ -256,7 +268,10 @@ def manage(args) -> None:
     systemctl("is-active", "--quiet", SERVICE)
     check_entry(config)
     print(link(config), flush=True)
-    print(f"本机认证通过。请仅向自己的设备 IP 放行 TCP {config['port']}。SOCKS5 本身不加密。", file=sys.stderr)
+    if config.get("shared_443"):
+        print("本机认证通过。公网入口依赖 443 分流，无需开放后端端口。SOCKS5 本身不加密。", file=sys.stderr)
+    else:
+        print(f"本机认证通过。请仅向自己的设备 IP 放行 TCP {config['port']}。SOCKS5 本身不加密。", file=sys.stderr)
     try:
         exit_ip = check_exit(config)
     except (ValueError, OSError, subprocess.TimeoutExpired):
@@ -270,14 +285,17 @@ def manage(args) -> None:
 
 
 def main() -> None:
-    if len(sys.argv) == 5 and sys.argv[1] == "serve":
-        asyncio.run(serve(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4]))
+    if len(sys.argv) in (5, 6) and sys.argv[1] == "serve":
+        bind = sys.argv[5] if len(sys.argv) == 6 else "0.0.0.0"
+        asyncio.run(serve(int(sys.argv[2]), int(sys.argv[3]), sys.argv[4], bind))
         return
     parser = argparse.ArgumentParser(description="管理 AimiliVPN 远程 SOCKS5 链接")
     commands = parser.add_subparsers(dest="action", required=True)
     enable = commands.add_parser("enable", help="开启并生成链接")
     enable.add_argument("--host", help="服务器公网 IPv4 或域名，默认自动检测")
     enable.add_argument("--port", type=int, help="远程端口，默认 8318")
+    enable.add_argument("--shared-443", action="store_true",
+                        help="由外部 TCP 分流器接入 443，本服务仅监听 127.0.0.1:18446")
     enable.add_argument("--gateway-port", type=int, help="本机代理端口，默认 8317")
     commands.add_parser("show", help="查看链接并检测出口")
     commands.add_parser("rotate", help="更换账号密码并撤销旧链接")

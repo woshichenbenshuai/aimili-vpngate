@@ -50,6 +50,18 @@ sudo python3 socks5_link.py enable
 
 若本机网关使用其他端口，在 `enable` 后加 `--gateway-port 端口号`。重复启用会更新并重启独立的 `aimilivpn-socks5.service`，保留现有账号密码。凭据保存在宿主机的 `/etc/aimilivpn-socks5.json`（权限 `0600`）。卸载主程序前请先关闭远程入口并撤销防火墙放行规则。
 
+#### 与现有 HTTPS 网站共用 TCP 443
+
+已配置 Nginx 分流的服务器直接用 `sudo python3 socks5_link.py show` 查看链接，或用 `rotate` 撤销旧凭据。首次部署使用 `sudo python3 socks5_link.py enable --shared-443 --host vpn.example.org`，将域名替换为指向 VPS 的 DNS 直连记录。这个选项仅设置认证服务和链接地址。后端固定监听 `127.0.0.1:18446`，链接显示公网端口 443，无需开放 8318 或其他后端端口。
+
+部署模板在 [deploy/aimili-443.stream](deploy/aimili-443.stream) 和 [deploy/aimili-443.js](deploy/aimili-443.js)。已在 Nginx 1.30.7 和匹配的官方 njs 模块上验证。迁移前请备份所有相关虚拟主机配置，包含符号链接的实际目标，检查回环端口是否空闲。
+
+1. 将这两个文件放入 `/etc/nginx/`。在主配置顶层加载 `load_module /usr/lib/nginx/modules/ngx_stream_js_module.so;`（已加载则跳过）。将 `include /etc/nginx/aimili-443.stream;` 放在 `http` 块外。如果已有 `stream` 块，需合并其内容。
+2. 模板接管 IPv4 的 443。将现有 HTTPS 虚拟主机的 IPv4 `listen 443 ssl;` 改为 `listen 127.0.0.1:18443 ssl;`，保留各站点原有的监听选项。检查自动跳转，可设置 `port_in_redirect off;` 避免返回内部端口。模板保留原有 IPv6 HTTPS 行为，代理域名应仅使用 A 记录。
+3. 运行 `nginx -t`，通过后平滑重载 Nginx，复核 HTTPS 站点、代理认证和真实出口。新增站点也使用内部 HTTPS 监听。回退时恢复原来的虚拟主机和主配置，验证并重载，再关闭认证服务。
+
+分流器按首字节识别 SOCKS5，通过回环地址 18445 转到认证服务。其他连接经 Nginx 的 `pass` 交给原网站，保留客户端地址。SOCKS5 握手不携带域名，所有指向此 IPv4 的名称都能访问同一认证入口。复用 443 不会为 SOCKS5 增加 TLS 加密。
+
 ### 🛠️ 快捷命令行 (CLI)
 
 安装成功后，系统会在全局注册 `ml` 快捷管理指令，直接运行 `ml` 可打开图形化交互终端，也可通过以下指令执行：
@@ -201,6 +213,8 @@ bash <(curl -Ls https://raw.githubusercontent.com/baoweise-bot/aimili-vpngate/ma
 Keep the unauthenticated local gateway `127.0.0.1:8317` private. For direct TCP access, restrict port `8318` to your client IP in the cloud and host firewalls. Run `sudo python3 socks5_link.py enable` from this checkout on the Linux host with systemd, Python 3.8+ and curl. This works with either Docker or a native installation. The command prints a private `socks5://user:password@host:8318` URL and checks authentication and egress over loopback. Use `--host vpn.example.org` to override the detected public address.
 
 Use `show` to retrieve the URL, `rotate` to replace credentials or `disable` to remove the separate service before uninstalling. SOCKS5 credentials and traffic travel in cleartext at the proxy layer. Use an encrypted tunnel on untrusted networks.
+
+For an IPv4 TCP multiplexer, `enable --shared-443 --host vpn.example.org` binds only to `127.0.0.1:18446` and advertises 443. Configure Nginx separately using the [stream](deploy/aimili-443.stream) and [njs](deploy/aimili-443.js) templates. Move the existing IPv4 HTTPS listeners to `127.0.0.1:18443` before reloading. No new public port is required.
 
 ### 🛠️ CLI Helper Commands
 

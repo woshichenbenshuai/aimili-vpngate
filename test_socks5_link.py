@@ -95,6 +95,31 @@ class RemoteGatewayTests(unittest.IsolatedAsyncioTestCase):
 
 
 class LinkManagementTests(unittest.TestCase):
+    def test_shared_443_keeps_backend_private_across_rotation_and_reenable(self):
+        with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
+             contextlib.redirect_stdout(io.StringIO()) as output, \
+             patch.multiple(remote, CONFIG=Path(tmp)/"config", UNIT=Path(tmp)/"unit", PROGRAM=Path(tmp)/"program"), \
+             patch.object(remote, "check_gateway"), patch.object(remote, "check_entry"), \
+             patch.object(remote, "check_exit", return_value="1.1.1.1"), \
+             patch.object(remote.socket, "socket") as probe, patch.object(remote, "systemctl"):
+            args = argparse.Namespace(action="enable", port=None, gateway_port=None,
+                                      host="vpn.example.org", shared_443=True)
+            remote.manage(args)
+            probe.return_value.__enter__.return_value.bind.assert_called_once_with(("127.0.0.1", 18446))
+            args.shared_443 = False
+            for args.action in ("rotate", "enable", "show"):
+                remote.manage(args)
+                config = json.loads(remote.CONFIG.read_text())
+                self.assertTrue(remote.link(config, remote.LOOPBACK).endswith("@127.0.0.1:18446"))
+                unit = remote.UNIT.read_text()
+                self.assertIn("serve 18446 8317", unit)
+                self.assertIn(" 127.0.0.1\n", unit)
+                self.assertNotIn("0.0.0.0", unit)
+            self.assertEqual(output.getvalue().count("@vpn.example.org:443\n"), 4)
+            args.action, args.port = "enable", 8318
+            with self.assertRaises(ValueError):
+                remote.manage(args)
+
     def test_default_link_uses_server_address_and_separate_port(self):
         with tempfile.TemporaryDirectory() as tmp, contextlib.redirect_stderr(io.StringIO()), \
              contextlib.redirect_stdout(io.StringIO()) as output, \
