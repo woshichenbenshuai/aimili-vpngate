@@ -63,6 +63,9 @@ VPNGATE_MIRROR_LIMIT = int(os.environ.get("VPNGATE_MIRROR_LIMIT", "4"))
 VPNGATE_POOL_ENABLED = os.environ.get("VPNGATE_POOL_ENABLED", "1").strip().lower() not in {
     "0", "false", "no", "off",
 }
+SKYKOV_POOL_ENABLED = os.environ.get("SKYKOV_POOL_ENABLED", "1").strip().lower() not in {
+    "0", "false", "no", "off",
+}
 VPNGATE_POOL_INDEX_URL = os.environ.get(
     "VPNGATE_POOL_INDEX_URL",
     "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/pool/latest.json",
@@ -200,7 +203,7 @@ SOURCE_PROBE_ORDER = tuple(
     item.strip().casefold()
     for item in os.environ.get(
         "SOURCE_PROBE_ORDER",
-        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank",
+        "Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha",
     ).split(",")
     if item.strip()
 )
@@ -689,7 +692,7 @@ def fetch_vpngate_mirror_urls() -> list[str]:
     return parse_vpngate_mirror_urls(html, VPNGATE_MIRROR_LIMIT)
 
 
-def vpngate_pool_urls(commit: str, rel_path: str) -> list[str]:
+def vpngate_pool_urls(commit: str, rel_path: str, *, skykov: bool = False) -> list[str]:
     commit_clean = str(commit or "").strip().lower()
     rel_clean = str(rel_path or "").strip().lstrip("/")
     if not _HEX40_RE.fullmatch(commit_clean):
@@ -697,7 +700,8 @@ def vpngate_pool_urls(commit: str, rel_path: str) -> list[str]:
     if not rel_clean or ".." in rel_clean.split("/"):
         raise RuntimeError(f"Invalid VPNGatePool path: {rel_path!r}")
     urls: list[str] = []
-    for template in (VPNGATE_POOL_CDN_BASE, VPNGATE_POOL_RAW_BASE):
+    bases = (node_feeds.SKYKOV_RAW,) if skykov else (VPNGATE_POOL_CDN_BASE, VPNGATE_POOL_RAW_BASE)
+    for template in bases:
         if not template:
             continue
         candidate = template.format(commit=commit_clean, path=rel_clean)
@@ -715,6 +719,8 @@ def fetch_vpngate_pool_verified_bytes(
     expected_sha256: str,
     max_bytes: int,
     timeout: int = 30,
+    *,
+    skykov: bool = False,
 ) -> bytes:
     sha_clean = str(expected_sha256 or "").strip().lower()
     if not _HEX64_RE.fullmatch(sha_clean):
@@ -722,7 +728,7 @@ def fetch_vpngate_pool_verified_bytes(
     if expected_bytes <= 0 or (max_bytes > 0 and expected_bytes > max_bytes):
         raise RuntimeError(f"VPNGatePool file size out of range for {rel_path}: {expected_bytes}")
     last_error: Exception | None = None
-    for url in vpngate_pool_urls(commit, rel_path):
+    for url in vpngate_pool_urls(commit, rel_path, skykov=skykov):
         try:
             raw = fetch_bytes_url(
                 url,
@@ -743,15 +749,26 @@ def fetch_vpngate_pool_verified_bytes(
     raise RuntimeError(f"VPNGatePool fetch failed for {rel_path}: {last_error}")
 
 
-def fetch_vpngate_pool_dataset() -> tuple[str, list[dict[str, Any]]]:
-    index = fetch_json_url(VPNGATE_POOL_INDEX_URL, timeout=20, max_bytes=65536)
+def fetch_vpngate_pool_dataset(*, skykov: bool = False) -> tuple[str, list[dict[str, Any]]]:
+    index_url = VPNGATE_POOL_INDEX_URL
+    revision = ""
+    if skykov:
+        # The mirror's data_commit belongs to its origin, not to GitHub.
+        # Pin the mirror revision before reading the index or any of its files.
+        ref = fetch_json_url(node_feeds.SKYKOV_REF, timeout=10, max_bytes=8192)
+        obj = ref.get("object") if isinstance(ref, dict) else None
+        revision = str(obj.get("sha", "")) if isinstance(obj, dict) else ""
+        if not _HEX40_RE.fullmatch(revision):
+            raise RuntimeError("Invalid Skykov mirror revision")
+        index_url = node_feeds.SKYKOV_RAW.format(commit=revision, path="pool/latest.json")
+    index = fetch_json_url(index_url, timeout=20, max_bytes=65536)
     if not isinstance(index, dict):
         raise RuntimeError("VPNGatePool index response was not a JSON object")
     if index.get("kind") != "vpngate-pool" or index.get("schema_version") != 1:
         raise RuntimeError(
             f"Unsupported VPNGatePool index schema: kind={index.get('kind')!r}, version={index.get('schema_version')!r}"
         )
-    commit = str(index.get("data_commit") or "").strip().lower()
+    commit = revision or str(index.get("data_commit") or "").strip().lower()
     if not _HEX40_RE.fullmatch(commit):
         raise RuntimeError("VPNGatePool index missing valid 40-char data_commit")
     files = index.get("files")
@@ -765,6 +782,7 @@ def fetch_vpngate_pool_dataset() -> tuple[str, list[dict[str, Any]]]:
         expected_sha256=str(servers_meta.get("sha256") or ""),
         max_bytes=VPNGATE_POOL_MAX_CATALOG_BYTES,
         timeout=45,
+        skykov=skykov,
     )
     payload = json.loads(raw.decode("utf-8"))
     servers = payload.get("servers") if isinstance(payload, dict) else None
@@ -892,6 +910,7 @@ def vpngate_pool_entry_to_node(entry: dict[str, Any], commit: str) -> dict[str, 
 
 
 def download_vpngate_pool_config(node: dict[str, Any]) -> str:
+    skykov = node_source_name(node) == "VPNGate-Skykov"
     commit = str(node.get("vpngate_pool_commit") or "").strip().lower()
     cfg_path = str(node.get("vpngate_pool_config_path") or "").strip()
     cfg_sha256 = str(node.get("vpngate_pool_config_sha256") or "").strip().lower()
@@ -907,6 +926,7 @@ def download_vpngate_pool_config(node: dict[str, Any]) -> str:
         expected_sha256=cfg_sha256,
         max_bytes=PUBLICVPNLIST_MAX_CONFIG_BYTES * 2,
         timeout=30,
+        skykov=skykov,
     )
     payload = json.loads(raw.decode("utf-8"))
     if not isinstance(payload, dict) or payload.get("kind") != "vpngate-pool-config" or payload.get("schema_version") != 1:
@@ -919,19 +939,24 @@ def download_vpngate_pool_config(node: dict[str, Any]) -> str:
         raise RuntimeError(
             f"VPNGatePool profile size mismatch: expected {expected_ovpn_bytes}, got {len(profile_bytes)}"
         )
-    return validate_openvpn_profile(profile_bytes, expected_ovpn_hash)
+    text = validate_openvpn_profile(profile_bytes, expected_ovpn_hash)
+    if skykov:
+        node_feeds.snapshot_profile(text, node["ip"])
+    return text
 
 
 def fetch_vpngate_pool_candidates(
     blacklist: dict[str, dict[str, Any]],
     seen_endpoints: set[str],
     country_filter: str | None = None,
+    *,
+    skykov: bool = False,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rejected: dict[str, int] = {}
-    if not VPNGATE_POOL_ENABLED:
+    if not VPNGATE_POOL_ENABLED or (skykov and not SKYKOV_POOL_ENABLED):
         return [], rejected
 
-    commit, entries = fetch_vpngate_pool_dataset()
+    commit, entries = fetch_vpngate_pool_dataset(skykov=skykov)
     nodes: list[dict[str, Any]] = []
     observed = seen_endpoints.copy()
     observed_host_protos = {
@@ -957,6 +982,10 @@ def fetch_vpngate_pool_candidates(
                 continue
         try:
             node = vpngate_pool_entry_to_node(entry, commit)
+            if skykov:
+                if not is_public_ipv4(node["ip"]):
+                    raise ValueError("Non-public address")
+                node["upstream_source"] = "VPNGate-Skykov"
         except Exception as exc:
             rejected["invalid_record"] = rejected.get("invalid_record", 0) + 1
             print(f"[vpngate_pool] invalid record {entry.get('ip')}: {exc}", flush=True)
@@ -1300,6 +1329,7 @@ def fetch_proxyscrape_candidates(
     blacklist: dict[str, dict[str, Any]],
     seen_endpoints: set[str],
     country_filter: str | None = None,
+    history: dict[str, dict] | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
     rejected: dict[str, int] = {}
     if not PROXY_POOL_ENABLED or not PROXYSCRAPE_ENABLED:
@@ -1371,7 +1401,7 @@ def fetch_proxyscrape_candidates(
         observed.add(endpoint_key)
 
     if 0 < PROXYSCRAPE_LIMIT < len(nodes):
-        nodes = balanced_slice(nodes, PROXYSCRAPE_LIMIT, Counter(), time.time())
+        nodes = limit_proxy_candidates(nodes, PROXYSCRAPE_LIMIT, history or {}, time.time())
     seen_endpoints.update(node_endpoint_key(node) for node in nodes)
     return nodes, rejected
 
@@ -1645,18 +1675,25 @@ def verified_exits(nodes: list[dict[str, Any]], now: float) -> dict[str, str]:
 
 def pool_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     now = time.time()
-    exits = verified_exits(nodes, now)
+    ready = [n for n in nodes if node_ready(n, now)]
+    exits = verified_exits(ready, now)
+    reachable = verified_exits([n for n in ready if n.get("reachability_ok") is True], now)
     countries = Counter(country for country in exits.values() if country)
+    connected = Counter(country for country in reachable.values() if country)
     return {
-        "high_purity_nodes": sum(node_ready(n, now) for n in nodes),
+        "high_purity_nodes": len(ready),
         "valid_nodes": len(exits),
         "valid_countries": len(countries),
         "valid_by_country": dict(countries),
+        "reachable_nodes": len(reachable),
+        "reachable_countries": len(connected),
+        "reachable_by_country": dict(connected),
     }
 
-def needs_refill(nodes: list[dict[str, Any]]) -> bool:
+def needs_refill(nodes: list[dict[str, Any]], *, check_reachability: bool = False) -> bool:
     stats = pool_stats(nodes)
-    return stats["valid_nodes"] < TARGET_VALID_NODES or stats["valid_countries"] < TARGET_VALID_COUNTRIES
+    metric = "reachable" if check_reachability and CONNECTIVITY_CHECK_ENABLED else "valid"
+    return stats[f"{metric}_nodes"] < TARGET_VALID_NODES or stats[f"{metric}_countries"] < TARGET_VALID_COUNTRIES
 
 def finalize_probe_result(
     base: dict[str, Any],
@@ -1674,11 +1711,13 @@ def finalize_probe_result(
     }
     if enrichment is not None:
         result["exit_ip"] = enrichment.get("ip", "")
+        # A previous endpoint's reachability is not evidence for a new check.
+        result["reachability_ok"] = enrichment.get("reachability_ok")
+        result["reachability_ms"] = enrichment.get("reachability_ms", 0)
         for key in (
             "owner", "asn", "as_name", "location", "ip_type", "quality",
             "exit_country", "is_proxy", "is_hosting", "is_mobile",
             "ippure_fraud_score", "ippure_is_residential", "ippure_is_broadcast",
-            "reachability_ok", "reachability_ms",
         ):
             if key in enrichment:
                 result[key] = enrichment.get(key)
@@ -2159,12 +2198,15 @@ def fetch_publicvpnlist_dataset() -> list[dict[str, Any]]:
     return [entry for entry in data if isinstance(entry, dict)]
 
 def ensure_node_config(node: dict[str, Any]) -> str:
+    def validated_cached(raw: bytes) -> str:
+        text = validate_openvpn_profile(raw, str(node.get("config_hash") or "").strip().lower())
+        if node_source_name(node) == "VPNGate-Skykov":
+            node_feeds.snapshot_profile(text, node["ip"])
+        return text
+
     config_text = str(node.get("config_text") or "")
     if config_text.strip():
-        return validate_openvpn_profile(
-            config_text.encode("utf-8"),
-            str(node.get("config_hash") or "").strip().lower(),
-        )
+        return validated_cached(config_text.encode("utf-8"))
 
     config_file = str(node.get("config_file") or "").strip()
     if config_file:
@@ -2174,7 +2216,7 @@ def ensure_node_config(node: dict[str, Any]) -> str:
                 cached_bytes = stream.read(PUBLICVPNLIST_MAX_CONFIG_BYTES + 1)
             expected_hash = str(node.get("config_hash") or "").strip().lower()
             if cached_bytes.strip() and profile_hash_matches(cached_bytes, expected_hash):
-                cached_config = validate_openvpn_profile(cached_bytes, expected_hash)
+                cached_config = validated_cached(cached_bytes)
                 node["config_text"] = cached_config
                 return cached_config
         except OSError:
@@ -2356,15 +2398,26 @@ def _fetch_extra_rows(source: str, country_code: str, page: int) -> list:
     if source in node_feeds.SNAPSHOTS:
         platform = node_feeds.GRANK_PLATFORMS[page - 1] if source == "VPNGate-Grank" else ""
         url = node_feeds.SNAPSHOTS[source].format(platform=platform)
+        if source == "VPNGate-Zdev":
+            payload = fetch_json_url(url, timeout=18, max_bytes=16 * 1024 * 1024)
+            rows = node_feeds.zdev_rows(payload, time.time())
+            if country_code:
+                rows = [r for r in rows if r.get("CountryShort") == country_code]
+            return rows[:MAX_SCAN_ROWS] if MAX_SCAN_ROWS > 0 else rows
         raw = fetch_bytes_url(url, timeout=12, max_bytes=4 * 1024 * 1024)
         text = raw.decode("utf-8-sig")
         expected = None
         if platform:
             text, expected = node_feeds.grank_csv(text, platform, time.time())
+        elif source == "VPNGate-Thiha":
+            metadata = fetch_json_url(node_feeds.THIHA_METADATA, timeout=8, max_bytes=32 * 1024)
+            expected = node_feeds.thiha_count(metadata, time.time())
         rows = parse_vpngate_rows(text)
         if (not rows or "OpenVPN_ConfigData_Base64" not in rows[0]
                 or (expected is not None and len(rows) != expected)):
             raise ValueError("Invalid VPNGate snapshot")
+        if country_code:
+            rows = [r for r in rows if r.get("CountryShort") == country_code]
         return rows[:MAX_SCAN_ROWS] if MAX_SCAN_ROWS > 0 else rows
     if source in node_feeds.JSON_DIRECTORIES:
         return node_feeds.json_directory(source, fetch_json_url)
@@ -2372,7 +2425,10 @@ def _fetch_extra_rows(source: str, country_code: str, page: int) -> list:
         return node_feeds.pvl_proxy_directory(fetch_json_url)
     if source == "GeoNode":
         url = node_feeds.geonode_url(page, country_code)
-        return node_feeds.public_rows(fetch_json_url(url, timeout=12, max_bytes=2 * 1024 * 1024), "data")
+        payload = fetch_json_url(url, timeout=12, max_bytes=2 * 1024 * 1024)
+        if page > 1 and isinstance(payload, dict) and payload.get("data") == []:
+            return []
+        return node_feeds.public_rows(payload, "data")
     if source == "FreshProxy":
         return node_feeds.public_rows(fetch_json_url(node_feeds.FRESH_PROXY, timeout=12, max_bytes=4 * 1024 * 1024))
     if source == "IPLocate":
@@ -2426,7 +2482,8 @@ def _extra_proxy_node(source: str, row: dict, now: float) -> dict:
 
 
 def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
-                           country_filter: str | None = None) -> tuple[list[dict], dict]:
+                           country_filter: str | None = None,
+                           history: dict[str, dict] | None = None) -> tuple[list[dict], dict]:
     """Fetch independently, then deduplicate in fixed order regardless of network timing."""
     sources = list(node_feeds.SNAPSHOTS) if VPNGATE_SNAPSHOTS_ENABLED else []
     if PROXY_POOL_ENABLED:
@@ -2444,11 +2501,15 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
     if not code:
         pages["GeoNode"] = range(1, 3)
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-        jobs = [(source, executor.submit(_fetch_extra_rows, source, code, page))
+        jobs = [(source, page, executor.submit(_fetch_extra_rows, source, code, page))
                 for source in sources for page in pages.get(source, (1,))]
-        for source, future in jobs:
+        for source, page, future in jobs:
             try:
-                groups[source].extend(future.result())
+                rows = future.result()
+                groups[source].extend(rows)
+                if (source == "GeoNode" and not code and 2 <= page < node_feeds.GEONODE_MAX_PAGES
+                        and len(rows) == node_feeds.GEONODE_PAGE_SIZE):
+                    jobs.append((source, page + 1, executor.submit(_fetch_extra_rows, source, code, page + 1)))
             except Exception as exc:
                 rejected[f"{source}_fetch_error"] += 1
                 log_to_json("WARNING", "Main", f"{source} directory failed: {exc}")
@@ -2486,7 +2547,7 @@ def fetch_extra_candidates(blacklist: dict, seen_endpoints: set[str],
             observed.add(key)
             batch.append(node)
         if not snapshot and 0 < EXTRA_PROXY_LIMIT < len(batch):
-            batch = balanced_slice(batch, EXTRA_PROXY_LIMIT, Counter(), now)
+            batch = limit_proxy_candidates(batch, EXTRA_PROXY_LIMIT, history or {}, now)
         seen_endpoints.update(node_endpoint_key(n) for n in batch)
         nodes.extend(batch)
         log_to_json("INFO", "Main", f"{source} returned {len(batch)} new candidate endpoints.")
@@ -2498,7 +2559,9 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
     candidates: list[dict[str, Any]] = []
     seen_endpoints: set[str] = set()
     rejected: dict[str, int] = {}
-    has_cache = len(cached_nodes()) > 0
+    cached = cached_nodes()
+    history = {node_endpoint_key(n): n for n in cached if n.get("ip")}
+    has_cache = bool(cached)
     max_attempts = 1 if has_cache else 2
     attempts_used = 0
     vpngate_last_error: Exception | None = None
@@ -2563,6 +2626,8 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
         deduped_rows: list[dict[str, str]] = []
         seen_raw_rows: set[tuple[str, str]] = set()
         for row in vpngate_rows:
+            if country_filter and not country_matches(country_filter, row.get("CountryLong"), row.get("CountryShort")):
+                continue
             ip = row.get("IP", "")
             encoded = row.get("OpenVPN_ConfigData_Base64", "")
             if not ip or not encoded:
@@ -2579,8 +2644,6 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
         )
         vpngate_added = 0
         for row in scan_rows:
-            if country_filter and not country_matches(country_filter, row.get("CountryLong"), row.get("CountryShort")):
-                continue
             ip = row.get("IP", "")
             encoded = row.get("OpenVPN_ConfigData_Base64", "")
             try:
@@ -2628,17 +2691,19 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
             log_to_json("WARNING", "Main", f"AutoOVPN source failed: {exc}")
 
     if VPNGATE_POOL_ENABLED:
-        log_to_json("INFO", "Main", "Fetching VPNGatePool rolling catalog...")
-        try:
-            pool_nodes, pool_rejected = fetch_vpngate_pool_candidates(blacklist, seen_endpoints, country_filter)
-            candidates.extend(pool_nodes)
-            for key, value in pool_rejected.items():
-                rejected[f"vpngate_pool_{key}"] = rejected.get(f"vpngate_pool_{key}", 0) + value
-            log_to_json("INFO", "Main", f"VPNGatePool returned {len(pool_nodes)} candidates.")
-        except Exception as exc:
-            rejected["vpngate_pool_error"] = rejected.get("vpngate_pool_error", 0) + 1
-            print(f"[vpngate_pool] source failed: {exc}", flush=True)
-            log_to_json("WARNING", "Main", f"VPNGatePool source failed: {exc}")
+        pools = ["vpngate_pool"]
+        if SKYKOV_POOL_ENABLED:
+            pools.append("skykov")
+        for pool in pools:
+            try:
+                pool_nodes, pool_rejected = fetch_vpngate_pool_candidates(
+                    blacklist, seen_endpoints, country_filter, skykov=pool == "skykov")
+                candidates.extend(pool_nodes)
+                rejected.update({f"{pool}_{key}": value for key, value in pool_rejected.items()})
+                log_to_json("INFO", "Main", f"{pool} returned {len(pool_nodes)} candidates.")
+            except Exception as exc:
+                rejected[f"{pool}_error"] = 1
+                log_to_json("WARNING", "Main", f"{pool} source failed: {exc}")
 
     if PROXY_POOL_ENABLED and MONOSANS_ENABLED:
         log_to_json("INFO", "Main", "Fetching Monosans SOCKS5/HTTP proxy candidates...")
@@ -2656,7 +2721,7 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
     if PROXY_POOL_ENABLED and PROXYSCRAPE_ENABLED:
         log_to_json("INFO", "Main", "Fetching ProxyScrape v4 SOCKS5/HTTPS proxy candidates...")
         try:
-            ps_nodes, ps_rejected = fetch_proxyscrape_candidates(blacklist, seen_endpoints, country_filter)
+            ps_nodes, ps_rejected = fetch_proxyscrape_candidates(blacklist, seen_endpoints, country_filter, history)
             candidates.extend(ps_nodes)
             for key, value in ps_rejected.items():
                 rejected[f"proxyscrape_{key}"] = rejected.get(f"proxyscrape_{key}", 0) + value
@@ -2679,7 +2744,7 @@ def fetch_candidates(country_filter: str | None = None) -> list[dict[str, Any]]:
             print(f"[proxifly] source failed: {exc}", flush=True)
             log_to_json("WARNING", "Main", f"Proxifly source failed: {exc}")
 
-    extra_nodes, extra_rejected = fetch_extra_candidates(blacklist, seen_endpoints, country_filter)
+    extra_nodes, extra_rejected = fetch_extra_candidates(blacklist, seen_endpoints, country_filter, history)
     candidates.extend(extra_nodes)
     rejected.update(extra_rejected)
     if not candidates and vpngate_last_error is not None:
@@ -3562,7 +3627,7 @@ def node_country(node: dict[str, Any]) -> str:
 
 
 def balanced_slice(nodes: list[dict[str, Any]], limit: int, coverage: Counter,
-                   now: float) -> list[dict[str, Any]]:
+                   now: float, pure_coverage: Counter | None = None) -> list[dict[str, Any]]:
     # Select a country with the fewest exits first, then rotate its sources.
     # Keep one sorted queue per pair so a large catalog need not be re-sorted.
     buckets = defaultdict(list)
@@ -3579,7 +3644,8 @@ def balanced_slice(nodes: list[dict[str, Any]], limit: int, coverage: Counter,
         country, source = pair
         node = buckets[pair][-1]
         key = probe_schedule_key(node, now)
-        return (counts[country], not country, key[0], source_counts[source],
+        return (counts[country], not country, key[0], pure_coverage[country] if pure_coverage else 0,
+                source_counts[source],
                 key[1], key[2], source_priority(node), key[3:])
 
     while buckets and (limit <= 0 or len(selected) < limit):
@@ -3594,11 +3660,50 @@ def balanced_slice(nodes: list[dict[str, Any]], limit: int, coverage: Counter,
     return selected
 
 
+def limit_proxy_candidates(nodes: list[dict], limit: int, history: dict[str, dict], now: float) -> list[dict]:
+    """Spend a directory cap on distinct, due hosts before backup ports.
+
+    Only use historical measurements for ordering. The normal merge is still
+    responsible for applying any of those measurements to the fresh records.
+    """
+    if limit <= 0 or len(nodes) <= limit:
+        return nodes
+    def rank(node: dict) -> tuple:
+        previous = history.get(node_endpoint_key(node))
+        return probe_schedule_key(previous or node, now)
+
+    hosts = set()
+    due, waiting, backups = [], [], []
+    for node in sorted(nodes, key=rank):
+        if node["ip"] in hosts:
+            backups.append(node)
+            continue
+        hosts.add(node["ip"])
+        if rank(node)[0] == 3:
+            waiting.append(node)
+        else:
+            due.append(node)
+
+    selected = []
+    counts = Counter()
+    for group in (due, waiting, backups):
+        slots = limit - len(selected)
+        if slots <= 0:
+            break
+        batch = balanced_slice(group, slots, counts, now) if len(group) > slots else group
+        selected.extend(batch)
+        counts.update(node_country(n) for n in batch)
+    return selected
+
+
 def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
                            country_filter: str | None = None) -> list[dict[str, Any]]:
     now = time.time()
-    exits = verified_exits(nodes, now)
-    coverage = Counter(exits.values())
+    pure = Counter(verified_exits(nodes, now).values())
+    coverage = pure
+    if CONNECTIVITY_CHECK_ENABLED:
+        reached = [n for n in nodes if n.get("reachability_ok") is True]
+        coverage = Counter(verified_exits(reached, now).values())
     pool = {}
     for node in nodes:
         if node.get("active") or hard_candidate_reject_reason(node):
@@ -3612,7 +3717,7 @@ def select_nodes_for_probe(nodes: list[dict[str, Any]], limit: int,
         host = node.get("ip") or node.get("remote_host") or node["id"]
         if host not in pool or key < probe_schedule_key(pool[host], now):
             pool[host] = node
-    return balanced_slice(list(pool.values()), limit, coverage, now)
+    return balanced_slice(list(pool.values()), limit, coverage, now, pure if CONNECTIVITY_CHECK_ENABLED else None)
 
 
 def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | None) -> dict[str, Any]:
@@ -3756,12 +3861,17 @@ def _maintain_valid_nodes(force: bool = False, country_filter: str | None = None
         tested += len(results)
         current = cached_nodes()
         connect_if_needed(current)
-        if not country_filter and not force and not needs_refill(cached_nodes()):
+        # A fresh directory can spend the remaining normal budget on missing
+        # reachable exits. A failed connectivity check alone must not trigger
+        # the fast refill loop or raise the per-round cap.
+        if not country_filter and not force and not needs_refill(current, check_reachability=refresh):
             break
 
     stats = pool_stats(cached_nodes())
     message = (f"{country_filter or '全部地区'}本轮检测 {tested} 个节点，"
                f"全池 {stats['valid_nodes']} 个独立纯净出口，覆盖 {stats['valid_countries']} 个地区")
+    if CONNECTIVITY_CHECK_ENABLED:
+        message += f"，其中 {stats['reachable_nodes']} 个通过连通性检查，覆盖 {stats['reachable_countries']} 个地区"
     set_state(last_check_at=time.time(), last_check_message=message)
     log_to_json("INFO", "Main", message)
     return message
@@ -5272,10 +5382,13 @@ function updateCountryFilter() {
   const select = $("country_filter");
   const prev = select.value;
   const counts = state.valid_by_country || {};
+  const reached = state.reachable_by_country || {};
   const countries = [...new Set([...sourceCountryOptions, ...nodes.map(nodeCountry)].filter(Boolean))];
-  countries.sort((a, b) => (counts[b] || 0) - (counts[a] || 0) || a.localeCompare(b, "zh-CN"));
+  countries.sort((a, b) => (state.connectivity_check_enabled && (reached[b] || 0) - (reached[a] || 0))
+    || (counts[b] || 0) - (counts[a] || 0) || a.localeCompare(b, "zh-CN"));
   select.innerHTML = `<option value="">全部地区（${countries.length}）</option>` + countries.map(c => {
-    const cnt = counts[c] ? ` · ${Number(counts[c])} 纯净` : "";
+    const cnt = counts[c] ? ` · ${Number(counts[c])} 纯净` +
+      (state.connectivity_check_enabled ? ` · ${Number(reached[c] || 0)} 连通` : "") : "";
     return `<option value="${esc(c)}">${esc(c)}${cnt}</option>`;
   }).join("");
   select.value = countries.includes(prev) ? prev : "";
@@ -5368,7 +5481,8 @@ function renderKPIs(activeNode) {
   $("kpi_valid_nodes").textContent = validNodes;
   $("kpi_target_nodes").textContent = `/ ${targetNodes}`;
   $("kpi_nodes_bar").style.width = `${Math.min(100, Math.round((validNodes / targetNodes) * 100))}%`;
-  $("kpi_nodes_sub").textContent = `总候选 ${nodes.length} 条 · 黑名单 ${Number(state.blacklisted_nodes || 0)} 条`;
+  $("kpi_nodes_sub").textContent = (state.connectivity_check_enabled ? `连通 ${Number(state.reachable_nodes || 0)} 个 · ` : "")
+    + `候选 ${nodes.length} 条 · 黑名单 ${Number(state.blacklisted_nodes || 0)} 条`;
 
   const modeEl = $("kpi_purity_mode");
   if (state.allow_openvpn_proxy_flag) {
@@ -5382,7 +5496,8 @@ function renderKPIs(activeNode) {
   $("kpi_valid_countries").textContent = validCountries;
   $("kpi_target_countries").textContent = `/ ${targetCountries}`;
   $("kpi_countries_bar").style.width = `${Math.min(100, Math.round((validCountries / targetCountries) * 100))}%`;
-  $("kpi_countries_sub").textContent = `目录共覆盖 ${catalogCountries} 个国家/地区`;
+  $("kpi_countries_sub").textContent = (state.connectivity_check_enabled ? `连通 ${Number(state.reachable_countries || 0)} 个地区 · ` : "")
+    + `目录覆盖 ${catalogCountries} 个地区`;
 
   const proxyAddr = displayProxyAddress();
   const proxyEl = $("kpi_local_proxy");
@@ -5840,7 +5955,8 @@ $("country_filter").onchange = async () => {
   const country = $("country_filter").value;
   stopCountryRefreshPolling();
   render();
-  if (!country || (state.valid_by_country || {})[country]) return;
+  const covered = state.connectivity_check_enabled ? state.reachable_by_country : state.valid_by_country;
+  if (!country || (covered || {})[country]) return;
   try {
     const res = await fetch("./api/refresh_country_nodes", {
       method: "POST",

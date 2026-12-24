@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import datetime
+import csv
 import hashlib
 import re
 import time
@@ -16,7 +17,12 @@ SNAPSHOTS = {
     "VPNGate-LuckyLukam": "https://raw.githubusercontent.com/luckylukam/vpngate_servers/main/data/vpngate-all.csv",
     "VPNGate-Sinspired": "https://raw.githubusercontent.com/sinspired/VpngateAPI/main/servers.csv",
     "VPNGate-Grank": "https://raw.githubusercontent.com/grank473/vpngate-snapshots/snap-{platform}/servers.csv",
+    "VPNGate-Zdev": "https://raw.githubusercontent.com/zdevpratik/vpn-list/main/seen.json",
+    "VPNGate-Thiha": "https://raw.githubusercontent.com/thihabobo/vpngate-cache/main/servers.csv",
 }
+THIHA_METADATA = "https://raw.githubusercontent.com/thihabobo/vpngate-cache/main/metadata.json"
+SKYKOV_REF = "https://api.github.com/repos/skykov/gate-pool/git/ref/heads/main"
+SKYKOV_RAW = "https://raw.githubusercontent.com/skykov/gate-pool/{commit}/{path}"
 GRANK_PLATFORMS = ("linux", "windows", "macos")
 JSON_DIRECTORIES = {
     "Litport": ("https://raw.githubusercontent.com/litportnet/free-proxy-list/live/proxies/all.json", 6),
@@ -25,6 +31,8 @@ JSON_DIRECTORIES = {
     "Proxmint": ("https://raw.githubusercontent.com/proxmint/free-proxy-list/main/proxies/all.json", 2),
 }
 GEONODE = "https://proxylist.geonode.com/api/proxy-list"
+GEONODE_PAGE_SIZE = 500
+GEONODE_MAX_PAGES = 6
 FRESH_PROXY = "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/proxylist.json"
 IPLOCATE = "https://raw.githubusercontent.com/iplocate/free-proxy-list/main/countries/{country}/proxies.txt"
 PVL_PROXY = "https://publicvpnlist.com/proxies/export.php?format=json"
@@ -55,7 +63,7 @@ def snapshot_profile(text: str, ip: str) -> str:
 
 
 def geonode_url(page: int, country: str = "") -> str:
-    params = dict(limit=500, page=page, sort_by="lastChecked", sort_type="desc", protocols="socks5,https")
+    params = dict(limit=GEONODE_PAGE_SIZE, page=page, sort_by="lastChecked", sort_type="desc", protocols="socks5,https")
     if country:
         params["country"] = country
     return GEONODE + "?" + urllib.parse.urlencode(params)
@@ -91,6 +99,40 @@ def grank_csv(text: str, platform: str, now: float) -> tuple[str, int]:
     if not match or match[2] != platform or not _recent(match[1], now, 24):
         raise ValueError("Invalid or stale VPNGate-Grank snapshot")
     return csv_text, int(match[3])
+
+
+def thiha_count(metadata: Any, now: float) -> int:
+    if not isinstance(metadata, dict) or not _recent_iso(metadata.get("last_updated_utc"), now, 24):
+        raise ValueError("Missing or stale VPNGate-Thiha metadata")
+    count = metadata.get("total_servers")
+    if type(count) is not int or count < 1:
+        raise ValueError("Invalid VPNGate-Thiha row count")
+    return count
+
+
+def zdev_rows(data: Any, now: float) -> list[dict]:
+    """The rolling directory stores [last_seen_epoch, VPN Gate CSV record]."""
+    fields = ("HostName", "IP", "Score", "Ping", "Speed", "CountryLong", "CountryShort",
+              "NumVpnSessions", "Uptime", "TotalUsers", "TotalTraffic", "LogType",
+              "Operator", "Message", "OpenVPN_ConfigData_Base64")
+    if not isinstance(data, dict):
+        raise ValueError("Invalid VPNGate-Zdev directory")
+    rows = []
+    for pair in data.values():
+        if not isinstance(pair, list) or len(pair) != 2:
+            continue
+        stamp, line = pair
+        if type(stamp) is not int or not _recent(stamp, now, 48) or not isinstance(line, str):
+            continue
+        try:
+            values = next(csv.reader([line], strict=True))
+        except (csv.Error, StopIteration):
+            continue
+        if len(values) == len(fields):
+            rows.append(dict(zip(fields, values)))
+    if not rows:
+        raise ValueError("Missing or stale VPNGate-Zdev records")
+    return rows
 
 
 def geonode(row: dict, now: float) -> Proxy:

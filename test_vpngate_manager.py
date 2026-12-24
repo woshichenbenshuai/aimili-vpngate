@@ -396,6 +396,37 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(manager.get_state()["valid_nodes"], 4)
         self.assertEqual(manager.get_state()["valid_countries"], 2)
 
+    def test_full_refresh_continues_to_reachable_goal_within_original_budget(self):
+        nodes = [dict(self.ready(1), reachability_ok=False), self.node(2, "德国"),
+                 self.node(3, "美国"), self.node(4, "巴西")]
+        manager.write_json(manager.NODES_FILE, nodes)
+        def probe(n):
+            n["_probe_extras"] = {"reachability_ok": True}
+            return f"203.0.113.{n['id']}", 10
+        def enrich(exits):
+            for item in exits:
+                item.update(ip_type="residential", quality="normal", owner="ISP", exit_country="德国")
+        with patch.multiple(manager, TARGET_VALID_NODES=2, TARGET_VALID_COUNTRIES=2,
+                            CONNECTIVITY_CHECK_ENABLED=True, MAINTENANCE_PROBE_NODES=2, MAX_TEST_NODES=1), \
+             patch.object(manager, "fetch_candidates", return_value=nodes), \
+             patch.object(manager, "active_node_running", return_value=True), \
+             patch.object(manager, "probe_tunnel", side_effect=probe) as test, \
+             patch.object(manager.vpn_utils, "enrich_ip_info", side_effect=enrich):
+            manager.maintain_valid_nodes(refresh=True)
+            self.assertEqual(test.call_count, 2)
+            current = manager.cached_nodes()
+            self.assertFalse(manager.needs_refill(current))
+            self.assertTrue(manager.needs_refill(current, check_reachability=True))
+            with patch.object(manager, "CONNECTIVITY_CHECK_ENABLED", False):
+                self.assertFalse(manager.needs_refill(current, check_reachability=True))
+
+    def test_new_measurement_does_not_inherit_stale_reachability(self):
+        node = dict(self.ready(1), reachability_ok=True, reachability_ms=75)
+        node.update(manager.finalize_probe_result(node, True, "", 10, dict(
+            ip="203.0.113.99", exit_country="日本", quality="normal", ip_type="residential", owner="ISP")))
+        self.assertTrue(manager.node_ready(node))
+        self.assertEqual(manager.pool_stats([node])["reachable_nodes"], 0)
+
     def test_probe_failure_cleans_only_its_own_route_process_and_temp_file(self):
         process = Mock()
         with patch.object(manager, "ensure_node_config", return_value="client\n"), \
@@ -594,6 +625,37 @@ class MultiSourceTests(unittest.TestCase):
             self.assertEqual(node["proto"], "udp")
             self.assertTrue(Path(node["config_file"]).exists())
 
+    def test_skykov_pins_mirror_not_origin_and_verifies_profile_on_every_load(self):
+        text = "client\nproto udp\nremote 41.90.1.70 1194\n"
+        origin, entry, envelope, _ = self._pool_fixture(ip="41.90.1.70", ovpn_text=text)
+        digest = hashlib.sha256(b"client\nproto udp\nremote").hexdigest()
+        servers = json.dumps({"servers": [entry]}).encode()
+        index = {"kind": "vpngate-pool", "schema_version": 1, "data_commit": origin,
+                 "files": {"pool/servers.json": {"bytes": len(servers), "sha256": hashlib.sha256(servers).hexdigest()}}}
+        pin = "b"*40
+        feeds = manager.node_feeds
+        base = feeds.SKYKOV_RAW.format(commit=pin, path="")
+        files = {feeds.SKYKOV_REF: json.dumps({"object": {"sha": pin}}).encode(),
+                 base+"pool/latest.json": json.dumps(index).encode(), base+"pool/servers.json": servers,
+                 base+entry["config"]["path"]: envelope}
+        with patch.object(manager, "fetch_bytes_url", side_effect=lambda url, **kw: files[url]) as fetch:
+            with patch.object(manager, "SKYKOV_POOL_ENABLED", False):
+                self.assertEqual(manager.fetch_vpngate_pool_candidates({}, set(), skykov=True), ([], {}))
+                fetch.assert_not_called()
+            nodes, _ = manager.fetch_vpngate_pool_candidates({}, set(), skykov=True)
+            self.assertEqual(fetch.call_count, 3)
+            self.assertEqual(nodes[0]["upstream_source"], "VPNGate-Skykov")
+            self.assertEqual(nodes[0]["vpngate_pool_commit"], pin)
+            with self.assertRaises(ValueError):
+                manager.ensure_node_config(nodes[0])
+            with patch.object(feeds, "VPNGATE_TEMPLATES", {digest}):
+                self.assertEqual(manager.ensure_node_config(nodes[0]), text)
+            with self.assertRaises(ValueError):
+                manager.ensure_node_config(nodes[0])
+            files[base+"pool/servers.json"] = servers[:-1]+b"!"
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                manager.fetch_vpngate_pool_dataset(skykov=True)
+
     def test_vpngate_pool_rejects_bad_config_path_and_blocked_directives(self):
         commit, entry, _, _ = self._pool_fixture(ovpn_text="client\nremote 198.51.100.40 1194 udp\n--up /bin/sh\n")
         bad_entry = json.loads(json.dumps(entry))
@@ -724,6 +786,7 @@ class MultiSourceTests(unittest.TestCase):
             "VPNGATE_MIRRORS_URL": manager.VPNGATE_MIRRORS_URL,
             "VPNGATE_MIRROR_LIMIT": str(manager.VPNGATE_MIRROR_LIMIT),
             "VPNGATE_POOL_ENABLED": "1",
+            "SKYKOV_POOL_ENABLED": "1",
             "VPNGATE_POOL_INDEX_URL": manager.VPNGATE_POOL_INDEX_URL,
             "VPNGATE_POOL_CDN_BASE": manager.VPNGATE_POOL_CDN_BASE,
             "VPNGATE_POOL_RAW_BASE": manager.VPNGATE_POOL_RAW_BASE,

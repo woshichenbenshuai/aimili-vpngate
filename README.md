@@ -112,26 +112,21 @@ sudo apt-get update
 ### ⚙️ 系统架构
 
 ```
-   [ 3x-ui / Xray ] 
-         │ (HTTP / SOCKS5)
-         ▼
-   [ 本地代理服务器 ] (Port 8317) ──(强制绑定 SO_BINDTODEVICE)──► [ tun0 虚拟网卡 ]
-         │                                                            │
-         │ (SSH, Web UI, etc. 依然走物理路由)                           │ (策略路由表 100)
-         ▼                                                            ▼
-   [ 物理网卡 eth0 ] ◄───────────────────────────────────────── [ OpenVPN 加密隧道 ]
-         │                                                            │
-         ▼ (真实服务器 IP 出站)                                         ▼ (VPNGate 落地节点出站)
-    (国内直连流量)                                               (解锁流媒体、锁区网站)
+客户端 → 本机 HTTP/SOCKS5 网关（8317）→ 当前选中的出口
+                                      ├─ OpenVPN → tun0（策略路由表 100）
+                                      └─ 上游 SOCKS5 或 HTTP 代理
+SSH 和管理页面使用主机原有路由。
 ```
 
 ### 🧪 节点持续化筛选
 
-管理页显示**独立纯净出口数和实测地区数**。选择“仅看纯净出口（去重）”可以按实际出口筛选。多个节点共用同一出口 IP 时只计一次。地区菜单按已验证出口数量排序，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
+管理页按实际出口 IP 去重，分别显示**纯净**和**连通**的出口数及地区数。纯净表示通过筛选，连通表示还通过了指定网址的访问检查。默认检查 `generate_204`，收到 HTTP 200 或 204 视为成功。结果只反映检测时对该网址的可达性。地区菜单优先按连通数排序，未检测的节点显示目录地区。按地区刷新会保留其他地区的节点。
 
-探测时通过临时 TUN 接口或上游代理访问 HTTPS 查 IP 服务，并行校验 `generate_204` 真实海外连通性及 `my.ippure.com/v1/info`（风险分 `fraudScore`、真住宅 `isResidential` 与原生/广播 `isBroadcast`，7 天缓存、接口异常自动降级），再结合 IP-API 批量归属与 `ipwho.is` 兜底综合打分。只有近期探测成功、识别为住宅或移动网络、纯度达到 `MIN_PURITY_SCORE=70`、风险分不超 `IPPURE_MAX_FRAUD_SCORE=50` 且通过前缀与运营商检查的出口才进入自动切换池，排序按纯度、真实可达性、原生优先、连续稳定次数与实测延迟综合防降级。本地代理网关同步监测真实流量滑动窗口拨号成功率，遇到连续失败或劣化立即唤醒健康检查与自愈切换。
+探测通过临时 TUN 接口或上游代理查询公网出口，结合 IP-API、`ipwho.is` 和 IPPure 的归属及风险信息打分。默认要求近期探测成功、住宅或移动网络、纯度至少 70 分，并通过前缀和运营商检查。IPPure 结果缓存 7 天，风险分超过 50 时按默认策略淘汰。**缺少风险分的出口仍可能通过其余检查，纯度评分无法证明运营者可信或不记录流量。**
 
-调度优先补齐缺少出口的地区，轮换来源，单轮同一主机只测一个端口。OpenVPN 节点走 `tun0` 策略路由，SOCKS5/HTTP 节点由本地网关直链上游转发。上游断线时网关关闭连接。OpenVPN 配置保存在 `vpngate_data/configs/`，PublicVPNList 与 VPNGatePool 在检测或连接时按需下载并校验 SHA-256。
+启用连通性检查时，调度优先补齐缺少连通出口的地区。自动全量刷新按已连通的独立纯净出口和地区数判断是否提前结束，每轮默认最多检测 160 个候选。关闭检查时按纯净数判断。只有纯净出口数或纯净地区数未达目标，才会触发快速补充。
+
+调度轮换来源，同一轮每台主机只测一个端口。额外代理目录与 ProxyScrape 超出上限时，结合探测历史优先选取不同主机，并平衡地区。OpenVPN 配置保存在 `vpngate_data/configs/`，PublicVPNList 与滚动池的配置按需下载并校验 SHA-256。
 
 除 PublicVPNList 的 OpenVPN 目录、VPNGate 主站及官方镜像、VPNGatePool、AutoOVPN、Monosans 和 ProxyScrape 外，默认还读取以下目录。管理页可按来源筛选。目录数据经过过滤、规范化，再按地址、端口和协议跨来源去重。最终统计只计入本机实测的独立纯净出口 IP 和出口地区。
 
@@ -142,7 +137,10 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | VPNGate-AbolDev、VPNGate-Douyuyin | [AbolDev](https://github.com/AbolDev/vpngate-mirror) 和 [douyuyin123-bit](https://github.com/douyuyin123-bit/vpngate-us-mirror) 的 VPNGate CSV 快照 |
 | VPNGate-LuckyLukam、VPNGate-Sinspired | [luckylukam](https://github.com/luckylukam/vpngate_servers) 和 [sinspired](https://github.com/sinspired/VpngateAPI) 的 VPNGate CSV 快照 |
 | VPNGate-Grank | [grank473](https://github.com/grank473/vpngate-snapshots) 的 Linux、Windows、macOS 快照合为一个来源。每份首行的来源和行数必须匹配，`epoch` 必须在最近 24 小时内 |
-| GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 最近 24 小时有检查、至少一次成功、上游在线率至少 50% 的 SOCKS5 或 HTTPS 代理。全量拉取两页，指定地区时直接按国家代码查询 |
+| VPNGate-Zdev | [zdevpratik](https://github.com/zdevpratik/vpn-list) 的 `seen.json` 单文件上限 16 MiB，逐条校验时间和配置模板，仅接收最近 48 小时的记录 |
+| VPNGate-Thiha | [thihabobo](https://github.com/thihabobo/vpngate-cache) 的 `metadata.json` 更新时间须在 24 小时内，记录总数须与 `servers.csv` 行数一致 |
+| VPNGate-Skykov | [skykov](https://github.com/skykov/gate-pool) 滚动池的目录和配置固定到同一 GitHub 提交，校验目录与配置摘要，并核对官方配置模板 |
+| GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 近 24 小时检查过、至少成功一次且在线率 ≥ 50% 的 SOCKS5 或 HTTPS 代理。全量先取两页，满页时继续，最多 6 页。指定地区只按国家代码取一页 |
 | PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
 | FreshProxy | [Fresh Proxy List](https://github.com/vakhov/fresh-proxy-list) 标记为支持 SOCKS5 或 HTTPS 且最近成功时间距目录更新不超过 3 小时的条目 |
 | IPLocate | [IPLocate](https://github.com/iplocate/free-proxy-list) 仅在指定地区刷新时查询对应国家的 SOCKS5 和 HTTPS 条目，跳过无地区信息的全量列表 |
@@ -151,28 +149,29 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | HProxy | [HProxy](https://github.com/hproxy-com/free-proxy-list/blob/main/live.json) 目录近 24 小时须有状态变化记录。仅保留在线的 SOCKS5 或 HTTPS 代理，要求 24 小时在线率 ≥ 60%、至少 5 次检查 |
 | Proxmint | [Proxmint](https://proxmint.com/free-proxies) 近 3 小时的快照，仅保留在线率 ≥ 50% 的 SOCKS5 代理。见下方[数据署名](#proxy-data-attribution) |
 
-公开节点的可用性会变化，出口评分不能证明运营者可信。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
+公开节点的可用性会变化。使用时请遵守各服务条款，保持端到端 HTTPS 验证。
 
 默认保持严格住宅/移动 IP 纯度（`ALLOW_OPENVPN_PROXY_FLAG=0`）；如需扩展 OpenVPN 地区覆盖，可将 `ALLOW_OPENVPN_PROXY_FLAG=1` 以允许“非机房且非云厂商 ISP、仅被标为 `proxy`”的 OpenVPN 出口（机房与代理池节点仍始终按严格纯度拦截）。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | ---: | --- |
 | `TARGET_VALID_NODES` / `TARGET_VALID_COUNTRIES` | 100 / 50 | 独立出口和地区的补充目标，实际数量取决于上游和 VPS 网络 |
-| `MAINTENANCE_PROBE_NODES` | 160 | 每轮最多检测的节点数，达到双目标后当轮提前结束 |
+| `MAINTENANCE_PROBE_NODES` | 160 | 每轮最多检测的候选数 |
 | `MAX_TEST_NODES` / `MAX_TEST_WORKERS` | 20 / 10 | 每批数量上限和每批并发上限 |
-| `REFILL_INTERVAL_SECONDS` | 90 | 未达目标时两轮之间的等待时间，优先使用已有目录 |
+| `REFILL_INTERVAL_SECONDS` | 90 | 纯净出口数或地区数不足时的快速补充间隔，单位为秒 |
 | `PUBLICVPNLIST_MAX_COUNTRY_PAGES` | 80 | JSON 目录不可用时，HTML 回退最多并行抓取的地区页面数 |
 | `VPNGATE_MIRRORS_ENABLED` / `VPNGATE_MIRROR_LIMIT` | 1 / 4 | 是否从 VPNGate 官方镜像列表并发补采及最多请求的镜像数 |
-| `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | 启用 `vpngate-list-mirror` 滚动池；默认仅保留已验证/可达/当前在线节点，避免离线历史节点浪费探测预算 |
+| `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | VPNGate 滚动池总开关，默认仅保留上游已验证、可达或当前在线的候选 |
+| `SKYKOV_POOL_ENABLED` | 1 | 依赖 `VPNGATE_POOL_ENABLED=1`，设为 0 可单独关闭 VPNGate-Skykov |
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
-| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 5 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
+| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 7 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
 | `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
 | `MONOSANS_LIMIT` / `PROXYSCRAPE_LIMIT` | 0 / 400 | Monosans（默认全量非机房节点）与 ProxyScrape v4（预筛 `alive+ssl+非机房非代理`）候选上限；`PROXIFLY_ENABLED` 默认 `0` 可按需开启 |
 | `ALLOW_OPENVPN_PROXY_FLAG` | 0 | 可选开关：设为 `1` 允许非机房住宅 ISP 的 OpenVPN 节点忽略 `proxy=true` 标志（默认严格关闭） |
-| `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 二次纯度复核（风险分/原生/广播）及风险分硬拦截上限 |
-| `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / gstatic 204 | 探测出口时并行执行 `generate_204` 真实海外连通性与延迟校验 |
+| `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 `my.ippure.com/v1/info` 复核，取得风险分时应用阈值 |
+| `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / https://www.gstatic.com/generate_204 | 检查出口对指定网址的连通性和延迟 |
 | `PROXY_DEGRADE_FAIL_THRESHOLD` / `PROXY_DEGRADE_MAX_SUCCESS_RATE` | 5 / 0.25 | 网关真实流量连续拨号失败阈值与 5 分钟滑动窗口成功率劣化阈值（触发秒级自愈复测） |
 | `IP_INFO_FALLBACK_URL` / `IP_INFO_FALLBACK_WORKERS` | ipwho.is / 4 | ip-api 批量查询缺失时的备用出口归属渠道和并发数 |
 | `FETCH_INTERVAL_SECONDS` / `CHECK_INTERVAL_SECONDS` | 960 / 960 | 自动刷新目录的最短间隔和常规维护间隔 |
@@ -197,20 +196,20 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 ### ✨ Key Features
 
 1. ⚡ **Auto-Collection & Multi-Threaded Probing**:
-   * Fetches PublicVPNList, VPNGate, VPNGatePool and AutoOVPN. Five additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired and Grank) must match known official profile templates. Grank combines Linux, Windows and macOS snapshots. Each header must match the source and row count and report an `epoch` within 24 hours. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all five.
-   * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint`. Use a comma-separated subset or leave it empty to disable all eight. Each contributes up to `EXTRA_PROXY_LIMIT=400` candidates after deduplication. IPLocate runs only on country refreshes. Only locally verified exits count toward coverage.
-   * Prioritizes regions with fewer verified exits and rotates sources such as Monosans, ProxyScrape, AutoOVPN, VPNGate, VPNGatePool, and IPSpeed.
-   * PublicVPNList and VPNGatePool profiles are downloaded lazily with SHA-256 verification when a node is tested or connected, while metadata is refreshed in bulk.
+   * Fetches PublicVPNList, VPNGate and AutoOVPN. Seven additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired, Grank, Zdev and Thiha) require a known official profile template. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all seven.
+   * Grank checks the source, row count and 24-hour timestamp in each Linux, Windows and macOS snapshot. Zdev limits `seen.json` to 16 MiB and accepts records seen within 48 hours. Thiha requires `metadata.json` from the last 24 hours with a row count matching `servers.csv`.
+   * `VPNGATE_POOL_ENABLED=1` enables the rolling pools. VPNGate-Skykov pins the catalog and profiles to one GitHub commit, verifies their hashes and checks the official profile template. Set `SKYKOV_POOL_ENABLED=0` to turn off Skykov alone. PublicVPNList and rolling pool profiles are downloaded on demand.
+   * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint`. Use a comma-separated subset or leave it empty to disable all eight. IPLocate runs only on country refreshes. GeoNode fetches two pages globally, continuing while pages are full up to six, or one page for a specific country.
+   * Each extra directory and ProxyScrape default to 400 candidates (`EXTRA_PROXY_LIMIT` and `PROXYSCRAPE_LIMIT`). Above these limits, selection uses probe history, favors distinct hosts and balances regions.
    * By default the full PublicVPNList catalog is retained; optional candidate filters can be enabled with `PUBLICVPNLIST_FILTER_CANDIDATES=1`.
    * Deny-listed IP prefixes remain blocked for every source; downloaded profiles are size-limited, hash-checked when available, and stored with restricted permissions.
-   * Measures each public exit over its own temporary tunnel or upstream proxy, verifying `generate_204` reachability and enriching purity with `ip-api.com`, `ipwho.is`, and `my.ippure.com/v1/info` (`fraudScore`, `isResidential`, `isBroadcast`). Only fresh residential/mobile exits passing purity and provider checks enter the pool (ranked by purity, reachability, native vs broadcast, consecutive stability, and latency); the local proxy gateway also monitors live dial success rates to trigger immediate health re-checks and failover on degradation.
-   * Targets 100 distinct exits across 50 countries by default. Each cycle checks up to 160 candidates in batches of 20, with up to 10 workers per batch. Actual availability depends on upstream supply and connectivity.
+   * Checks each exit through a temporary tunnel or upstream proxy. By default, residential or mobile exits must pass provider checks and score at least 70. IPPure fraud scores above 50 disqualify an exit under the defaults. An exit can still qualify without a fraud score. These checks cannot establish operator trust or logging practices.
+   * The dashboard counts distinct qualifying exit IPs and regions separately from the subset that also reached the test URL (HTTP 200 or 204). With connectivity checks enabled, scheduled full refreshes prioritize gaps in reachable coverage and use that subset for the default targets of 100 exits and 50 regions. Each cycle tests up to 160 candidates in batches of 20 with 10 workers. Only a shortfall in qualifying exits or regions triggers the 90-second refill interval.
 2. 🔒 **Anti-Lockout Routing (Policy Routing)**:
    * Directs traffic from the virtual adapter `tun0` to a customized routing table (Table 100) without altering the system's default gateway.
    * Keeps SSH sessions and server administration panels unaffected by the active VPN.
-3. 🚫 **Fail-Safe Leak Protection**:
-   * Outbound socket connections inside the local proxy server are strictly bound to `tun0` via `SO_BINDTODEVICE`.
-   * If the VPN disconnects, proxy requests are instantly blocked with a `502 Bad Gateway` instead of falling back to the VPS physical IP address.
+3. **Gateway routing**
+   * The local gateway binds OpenVPN traffic to `tun0`. For SOCKS5 or HTTP exits it forwards connections directly to the selected upstream proxy. Failed upstream connections close without falling back to the VPS public address.
 4. 🖥️ **Modern Web UI Panel**:
    * Sleek dark/light responsive console (default port `17002`).
    * Provides real-time geolocation, ISP, ASN, latency, and IP-type (residential/datacenter) detection.

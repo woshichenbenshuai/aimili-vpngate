@@ -112,6 +112,44 @@ class DirectoryTests(unittest.TestCase):
         self.assertFalse(m.node_ready(nodes[0]))
         self.assertEqual(nodes[0]["exit_ip"], "")
 
+    def test_geonode_stops_at_short_page_and_never_exceeds_six(self):
+        for last in (3, 6):
+            def rows(source, cc, page):
+                count = 1 if page == last and last < 6 else 2
+                return [geo(f"41.90.1.{page * 2 + i}") for i in range(count)]
+            with patch.object(feeds, "GEONODE_PAGE_SIZE", 2), \
+                 patch.object(m, "_fetch_extra_rows", side_effect=rows) as fetch:
+                nodes, rejected = m.fetch_extra_candidates({}, set())
+            self.assertEqual(fetch.call_count, last)
+            self.assertFalse(rejected)
+            self.assertEqual(len(nodes), 5 if last == 3 else 12)
+
+    def test_zdev_filters_each_timestamp_and_country_before_cap(self):
+        now = int(time.time())
+        line = 'host,41.90.1.70,10,20,30,Kenya,KE,0,0,0,0,log,op,"hi, all",abc'
+        data = {"old": [now-172801, line], "bad": [now, "incomplete"], "future": [now+600, line],
+                "other": [now, line.replace("Kenya,KE", "Peru,PE")], "ok": [now-600, line]}
+        self.assertEqual(len(feeds.zdev_rows(data, now)), 2)
+        with patch.object(m, "fetch_json_url", return_value=data) as fetch, patch.object(m, "MAX_SCAN_ROWS", 1):
+            rows = m._fetch_extra_rows("VPNGate-Zdev", "KE", 1)
+        self.assertEqual([r["Message"] for r in rows], ["hi, all"])
+        self.assertEqual([r["CountryShort"] for r in rows], ["KE"])
+        self.assertEqual(fetch.call_args.kwargs["max_bytes"], 16 * 1024 * 1024)
+        with self.assertRaises(ValueError):
+            feeds.zdev_rows({"old": data["old"]}, now)
+
+    def test_thiha_requires_current_matching_metadata(self):
+        raw = b"*vpn_servers\n#IP,CountryShort,OpenVPN_ConfigData_Base64\n41.90.1.70,KE,abc\n*\n"
+        data = dict(last_updated_utc=self._utc(2), total_servers=1)
+        with patch.object(m, "fetch_bytes_url", return_value=raw), \
+             patch.object(m, "fetch_json_url", return_value=data) as meta:
+            self.assertEqual(len(m._fetch_extra_rows("VPNGate-Thiha", "", 1)), 1)
+            for bad in (dict(data, total_servers=2), dict(data, total_servers=True),
+                        dict(data, last_updated_utc=self._utc(25))):
+                meta.return_value = bad
+                with self.assertRaises(ValueError):
+                    m._fetch_extra_rows("VPNGate-Thiha", "", 1)
+
     def test_geonode_rejects_bad_rows_and_balances_after_deduplication(self):
         rows = [geo("10.1.1.1"), geo("219.100.37.1"), geo("41.90.1.71"), geo("41.90.1.72"),
                 geo(org="Amazon AWS"), geo(port=65536), geo(port=12.5), geo(auth="required"),
