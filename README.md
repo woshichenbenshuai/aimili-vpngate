@@ -126,6 +126,12 @@ SSH 和管理页面使用主机原有路由。
 
 启用连通性检查时，调度优先补齐缺少连通出口的地区。自动全量刷新按已连通的独立纯净出口和地区数判断是否提前结束，每轮默认最多检测 160 个候选。关闭检查时按纯净数判断。只有纯净出口数或纯净地区数未达目标，才会触发快速补充。
 
+地区只剩一个独立出口时，默认会在最后一次验证到期前 32 分钟内安排复测，最多占每轮预算的四分之一。多个节点共用同一出口时，以最新的有效记录为准。缺少连通出口的地区会提前重试纯度合格但连通失败的节点，默认首次等待 1 小时，连续失败后延长。过去 24 小时内曾成功的出口如果临时失效，前两次失败经过正常退避后可优先复测。调度跳过当前活动主机。
+
+管理页选择「仅看连通出口（去重）」可按出口 IP 筛选。近 24 小时统计从升级后开始，按节点记录检测成功次数、检测总数、成功延迟中位数和意外掉线次数。开启连通检测时，成功要求同时通过纯度和连通检查。中位数取最近 101 次有正延迟记录的成功检测。检测成功率受采样频率影响，不能代表持续在线时长。活动连接的连续成功样本最多缓冲 5 分钟，进程异常退出时可能丢失尚未落盘的样本。节点暂时离池后，`stability_history.json` 用端点和配置的摘要保留窗口内的数值样本，重新入池仍需验证。
+
+启用连通检查时，自动切换仅选近期已验证连通的纯净节点。近 24 小时至少检测 4 次且成功率低于 50% 的节点暂停参与自动切换，复测或旧样本过期后自动重新评估。相同纯度和原生 IP 条件下，优先选择掉线少且多次检测稳定的节点。
+
 调度轮换来源，同一轮每台主机只测一个端口。额外代理目录与 ProxyScrape 超出上限时，结合探测历史优先选取不同主机，并平衡地区。OpenVPN 配置保存在 `vpngate_data/configs/`，PublicVPNList 与滚动池的配置按需下载并校验 SHA-256。
 
 除 PublicVPNList 的 OpenVPN 目录、VPNGate 主站及官方镜像、VPNGatePool、AutoOVPN、Monosans 和 ProxyScrape 外，默认还读取以下目录。管理页可按来源筛选。目录数据经过过滤、规范化，再按地址、端口和协议跨来源去重。最终统计只计入本机实测的独立纯净出口 IP 和出口地区。
@@ -139,6 +145,8 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | VPNGate-Grank | [grank473](https://github.com/grank473/vpngate-snapshots) 的 Linux、Windows、macOS 快照合为一个来源。每份首行的来源和行数必须匹配，`epoch` 必须在最近 24 小时内 |
 | VPNGate-Zdev | [zdevpratik](https://github.com/zdevpratik/vpn-list) 的 `seen.json` 单文件上限 16 MiB，逐条校验时间和配置模板，仅接收最近 48 小时的记录 |
 | VPNGate-Thiha | [thihabobo](https://github.com/thihabobo/vpngate-cache) 的 `metadata.json` 更新时间须在 24 小时内，记录总数须与 `servers.csv` 行数一致 |
+| VPNGate-AJX | [atajanofficial](https://github.com/atajanofficial/ajx-vpn-server-list) 的 JSON 快照，校验官方上游、24 小时内的刷新时间、文件大小、SHA-256、记录数和配置中的协议及端口 |
+| VPNGate-Ezedin63、VPNGate-Aura | [ezedin63](https://github.com/ezedin63/vpngate-mirror) 和 [aura-vpn](https://github.com/mazenosman968-maker/aura-vpn) 的 VPNGate CSV 快照 |
 | VPNGate-Skykov | [skykov](https://github.com/skykov/gate-pool) 滚动池的目录和配置固定到同一 GitHub 提交，校验目录与配置摘要，并核对官方配置模板 |
 | GeoNode | [GeoNode](https://geonode.com/free-proxy-list) 近 24 小时检查过、至少成功一次且在线率 ≥ 50% 的 SOCKS5 或 HTTPS 代理。全量先取两页，满页时继续，最多 6 页。指定地区只按国家代码取一页 |
 | PVLProxy | [PublicVPNList 代理导出](https://publicvpnlist.com/proxies/download/)每小时缓存一次，仅采纳最近 48 小时有 HTTPS 成功记录的候选。[来源及使用说明](https://publicvpnlist.com/proxies/sources/) |
@@ -164,7 +172,7 @@ VPNGate 快照只接受单一公网 IPv4、地址匹配且符合已核验官方�
 | `VPNGATE_POOL_ENABLED` / `VPNGATE_POOL_ONLY_VERIFIED` | 1 / 1 | VPNGate 滚动池总开关，默认仅保留上游已验证、可达或当前在线的候选 |
 | `SKYKOV_POOL_ENABLED` | 1 | 依赖 `VPNGATE_POOL_ENABLED=1`，设为 0 可单独关闭 VPNGate-Skykov |
 | `AUTOOVPN_ENABLED` | 1 | 是否启用 `9xN/auto-ovpn` 公开 OpenVPN 快照源 |
-| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 7 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
+| `VPNGATE_SNAPSHOTS_ENABLED` | 1 | 启用 10 个 VPNGate 快照来源，其中 Grank 提供 3 份 CSV |
 | `PROXY_POOL_ENABLED` / `PROXY_TEST_TIMEOUT_SECONDS` | 1 / 8 | 上游 SOCKS5/HTTP 代理池总开关及单节点 HTTPS 出口检测超时秒数 |
 | `EXTRA_PROXY_SOURCES` | GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint | 额外启用的代理目录，逗号分隔，留空关闭这些目录 |
 | `EXTRA_PROXY_LIMIT` | 400 | 每个额外代理目录的候选上限，去重后按地区均衡选取，0 为不限 |
@@ -196,7 +204,7 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
 ### ✨ Key Features
 
 1. ⚡ **Auto-Collection & Multi-Threaded Probing**:
-   * Fetches PublicVPNList, VPNGate and AutoOVPN. Seven additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired, Grank, Zdev and Thiha) require a known official profile template. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all seven.
+   * Fetches PublicVPNList, VPNGate and AutoOVPN. Ten additional VPNGate sources (AbolDev, Douyuyin, LuckyLukam, Sinspired, Grank, Zdev, Thiha, AJX, Ezedin63 and Aura) require a known official profile template. Set `VPNGATE_SNAPSHOTS_ENABLED=0` to disable all ten. AJX checks the upstream URL, 24-hour timestamp, file size, SHA-256, record count and profile transport details.
    * Grank checks the source, row count and 24-hour timestamp in each Linux, Windows and macOS snapshot. Zdev limits `seen.json` to 16 MiB and accepts records seen within 48 hours. Thiha requires `metadata.json` from the last 24 hours with a row count matching `servers.csv`.
    * `VPNGATE_POOL_ENABLED=1` enables the rolling pools. VPNGate-Skykov pins the catalog and profiles to one GitHub commit, verifies their hashes and checks the official profile template. Set `SKYKOV_POOL_ENABLED=0` to turn off Skykov alone. PublicVPNList and rolling pool profiles are downloaded on demand.
    * Alongside Monosans and ProxyScrape, `EXTRA_PROXY_SOURCES` defaults to `GeoNode,PVLProxy,FreshProxy,IPLocate,Litport,ProxyHealth,HProxy,Proxmint`. Use a comma-separated subset or leave it empty to disable all eight. IPLocate runs only on country refreshes. GeoNode fetches two pages globally, continuing while pages are full up to six, or one page for a specific country.
@@ -205,6 +213,8 @@ Linux 部署需要 OpenVPN、curl、iproute2、可用的 TUN 设备和网络管�
    * Deny-listed IP prefixes remain blocked for every source; downloaded profiles are size-limited, hash-checked when available, and stored with restricted permissions.
    * Checks each exit through a temporary tunnel or upstream proxy. By default, residential or mobile exits must pass provider checks and score at least 70. IPPure fraud scores above 50 disqualify an exit under the defaults. An exit can still qualify without a fraud score. These checks cannot establish operator trust or logging practices.
    * The dashboard counts distinct qualifying exit IPs and regions separately from the subset that also reached the test URL (HTTP 200 or 204). With connectivity checks enabled, scheduled full refreshes prioritize gaps in reachable coverage and use that subset for the default targets of 100 exits and 50 regions. Each cycle tests up to 160 candidates in batches of 20 with 10 workers. Only a shortfall in qualifying exits or regions triggers the 90-second refill interval.
+   * Regions with one distinct exit can use up to one quarter of the probe budget for early renewal, by default in the last 32 minutes. Where reachability is missing, otherwise qualifying exits can retry after an hour by default, with longer waits after repeated failures.
+   * Filter to unique reachable exits and compare recorded checks over the last 24 hours. The median uses up to 101 successful positive latency readings. Check success rates depend on sampling frequency. Active checks can be buffered for up to five minutes before being saved. With connectivity checks enabled, failover requires a recent confirmed connection. Nodes with four or more checks and less than 50% success temporarily leave automatic selection until their rolling results improve.
 2. 🔒 **Anti-Lockout Routing (Policy Routing)**:
    * Directs traffic from the virtual adapter `tun0` to a customized routing table (Table 100) without altering the system's default gateway.
    * Keeps SSH sessions and server administration panels unaffected by the active VPN.

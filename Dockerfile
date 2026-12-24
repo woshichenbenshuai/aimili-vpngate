@@ -68,7 +68,7 @@ ENV PYTHONUNBUFFERED=1 \
     PROXY_DEGRADE_MAX_SUCCESS_RATE=0.25 \
     PROXY_DEGRADE_SLOW_MS=3500 \
     PROBE_RECHECK_INTERVAL_SECONDS=21600 \
-    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha \
+    SOURCE_PROBE_ORDER=Monosans,ProxyScrape,GeoNode,PVLProxy,FreshProxy,AutoOVPN,VPNGate,VPNGatePool,VPNGate-AbolDev,VPNGate-Douyuyin,IPSpeed,RiseupVPN,CoopVPN,CynegeirusOVPN,ZoultOVPN,publicvpnlist,Proxifly,IPLocate,Litport,ProxyHealth,HProxy,Proxmint,VPNGate-LuckyLukam,VPNGate-Sinspired,VPNGate-Grank,VPNGate-Skykov,VPNGate-Zdev,VPNGate-Thiha,VPNGate-AJX,VPNGate-Ezedin63,VPNGate-Aura \
     MAX_NODE_SESSIONS=30 \
     MAX_NODE_PING=350 \
     MIN_NODE_SPEED=1000000 \
@@ -87,7 +87,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY proxy_server.py vpn_utils.py node_feeds.py vpngate_manager.py ./
+COPY proxy_server.py vpn_utils.py node_feeds.py node_stability.py vpngate_manager.py ./
 
 RUN mkdir -p /data
 

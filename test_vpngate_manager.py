@@ -342,7 +342,7 @@ class PoolTests(unittest.TestCase):
         self.assertEqual(manager.select_nodes_for_probe([failed, current], 20), [failed])
 
     def test_connection_failure_does_not_retry_same_bad_profile(self):
-        manager.write_json(manager.NODES_FILE, [self.ready(1), self.ready(2)])
+        manager.write_json(manager.NODES_FILE, [dict(self.ready(i), reachability_ok=True) for i in (1, 2)])
         with patch.object(manager, "log_to_json"), patch("builtins.print"), \
              patch.object(manager, "ensure_node_config", side_effect=RuntimeError("missing profile")), \
              patch.object(manager, "stop_active_openvpn"), patch.object(manager, "collector_wakeup") as wakeup:

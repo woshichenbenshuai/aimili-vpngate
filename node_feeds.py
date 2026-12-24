@@ -5,6 +5,7 @@ from dataclasses import dataclass
 from datetime import datetime
 import csv
 import hashlib
+import json
 import re
 import time
 from typing import Any
@@ -19,8 +20,12 @@ SNAPSHOTS = {
     "VPNGate-Grank": "https://raw.githubusercontent.com/grank473/vpngate-snapshots/snap-{platform}/servers.csv",
     "VPNGate-Zdev": "https://raw.githubusercontent.com/zdevpratik/vpn-list/main/seen.json",
     "VPNGate-Thiha": "https://raw.githubusercontent.com/thihabobo/vpngate-cache/main/servers.csv",
+    "VPNGate-AJX": "https://raw.githubusercontent.com/atajanofficial/ajx-vpn-server-list/main/servers.json",
+    "VPNGate-Ezedin63": "https://raw.githubusercontent.com/ezedin63/vpngate-mirror/main/data/vpngate.csv",
+    "VPNGate-Aura": "https://raw.githubusercontent.com/mazenosman968-maker/aura-vpn/main/mirror/vpngate.csv",
 }
 THIHA_METADATA = "https://raw.githubusercontent.com/thihabobo/vpngate-cache/main/metadata.json"
+AJX_METADATA = "https://raw.githubusercontent.com/atajanofficial/ajx-vpn-server-list/main/metadata.json"
 SKYKOV_REF = "https://api.github.com/repos/skykov/gate-pool/git/ref/heads/main"
 SKYKOV_RAW = "https://raw.githubusercontent.com/skykov/gate-pool/{commit}/{path}"
 GRANK_PLATFORMS = ("linux", "windows", "macos")
@@ -108,6 +113,46 @@ def thiha_count(metadata: Any, now: float) -> int:
     if type(count) is not int or count < 1:
         raise ValueError("Invalid VPNGate-Thiha row count")
     return count
+
+
+def ajx_rows(raw: bytes, metadata: Any, now: float) -> list[dict]:
+    """Check that this is one complete AJX refresh. Profiles still need snapshot_profile."""
+    if (not isinstance(metadata, dict) or type(metadata.get("schema_version")) is not int
+            or metadata["schema_version"] != 1):
+        raise ValueError("Invalid VPNGate-AJX metadata")
+    source = metadata.get("source")
+    if not isinstance(source, dict) or source.get("url") != "https://www.vpngate.net/api/iphone/":
+        raise ValueError("Invalid VPNGate-AJX source")
+    stamp = source.get("retrieved_at")
+    if type(stamp) is not int or not _recent(stamp // 1000, now, 24):
+        raise ValueError("Missing or stale VPNGate-AJX timestamp")
+    hashes = metadata.get("file_hashes")
+    info = hashes.get("servers.json") if isinstance(hashes, dict) else None
+    if (not isinstance(info, dict) or type(info.get("size")) is not int or info["size"] != len(raw)
+            or info.get("sha256") != hashlib.sha256(raw).hexdigest()):
+        raise ValueError("VPNGate-AJX file mismatch")
+    data = json.loads(raw.decode("utf-8"))
+    count = metadata.get("server_count")
+    if (not isinstance(data, dict) or type(data.get("schema_version")) is not int or data["schema_version"] != 1
+            or data.get("stale") is not False or data.get("last_refresh_error") is not None
+            or type(data.get("last_successful_refresh")) is not int or data["last_successful_refresh"] != stamp
+            or type(count) is not int or count < 1
+            or not isinstance(data.get("servers"), list) or len(data["servers"]) != count):
+        raise ValueError("Invalid VPNGate-AJX snapshot")
+    rows = []
+    for item in data["servers"]:
+        if (not isinstance(item, dict) or not isinstance(item.get("hostname", ""), str)
+                or not isinstance(item.get("country", ""), str)):
+            rows.append({})
+            continue
+        rows.append({
+            "IP": item.get("ip"), "CountryShort": item.get("country_code"),
+            "HostName": item.get("hostname", ""), "CountryLong": item.get("country", ""),
+            "Score": item.get("score"), "Ping": item.get("ping"), "Speed": item.get("speed"),
+            "NumVpnSessions": item.get("sessions"), "OpenVPN_ConfigData_Base64": item.get("openvpn_config_base64"),
+            "Protocol": item.get("protocol"), "Port": item.get("port"),
+        })
+    return rows
 
 
 def zdev_rows(data: Any, now: float) -> list[dict]:

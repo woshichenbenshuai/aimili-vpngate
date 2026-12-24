@@ -1,6 +1,7 @@
 import base64
 from collections import Counter
 import hashlib
+import json
 import time
 import unittest
 from unittest.mock import Mock, patch
@@ -149,6 +150,95 @@ class DirectoryTests(unittest.TestCase):
                 meta.return_value = bad
                 with self.assertRaises(ValueError):
                     m._fetch_extra_rows("VPNGate-Thiha", "", 1)
+
+    @staticmethod
+    def _ajx_snapshot(entries, stamp, **changes):
+        payload = dict(schema_version=1, last_successful_refresh=stamp, stale=False,
+                       last_refresh_error=None, servers=entries)
+        payload.update(changes)
+        raw = json.dumps(payload).encode()
+        source = dict(url="https://www.vpngate.net/api/iphone/", retrieved_at=stamp)
+        file_info = dict(size=len(raw), sha256=hashlib.sha256(raw).hexdigest())
+        return raw, dict(schema_version=1, source=source, server_count=len(entries),
+                         file_hashes={"servers.json": file_info})
+
+    def test_ajx_requires_fresh_matching_manifest_and_complete_snapshot(self):
+        now = int(time.time())
+        stamp = now * 1000
+        raw, meta = self._ajx_snapshot([{}], stamp)
+        info = meta["file_hashes"]["servers.json"]
+        bad_meta = [
+            None, {}, dict(meta, server_count=True), dict(meta, server_count=2), dict(meta, schema_version=True),
+            dict(meta, source=dict(meta["source"], url="https://invalid.example/")),
+            dict(meta, file_hashes={"servers.json": dict(info, size=len(raw)+1)}),
+            dict(meta, file_hashes={"servers.json": dict(info, sha256="0"*64)}),
+        ]
+        for bad in bad_meta:
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                feeds.ajx_rows(raw, bad, now)
+        for pair in (self._ajx_snapshot([{}], stamp - 86401000),
+                     self._ajx_snapshot([{}], stamp + 301000),
+                     self._ajx_snapshot([{}], stamp, last_successful_refresh=stamp-1),
+                     self._ajx_snapshot([{}], stamp, stale=True),
+                     self._ajx_snapshot([{}], stamp, last_refresh_error="timeout"),
+                     self._ajx_snapshot([{}], stamp, schema_version=True),
+                     self._ajx_snapshot([{}], stamp, schema_version=2),
+                     self._ajx_snapshot([], stamp)):
+            with self.subTest(pair=pair), self.assertRaises(ValueError):
+                feeds.ajx_rows(*pair, now)
+
+    def test_ajx_filters_before_cap_and_checks_port_protocol_and_template(self):
+        text = b"client\nproto tcp\nremote 41.90.1.70 443\n"
+        entry = dict(ip="41.90.1.70", country_code="KE", hostname="test", protocol="tcp", port=443,
+                     ping=18, sessions=5, openvpn_config_base64=base64.b64encode(text).decode(),
+                     verification={"status": "verified"}, exit_ip="8.8.8.8")
+        raw, meta = self._ajx_snapshot([dict(entry, country_code="PE"), entry, entry], int(time.time()*1000))
+        name = "VPNGate-AJX"
+        with patch.object(m, "fetch_json_url", return_value=meta) as metadata, \
+             patch.object(m, "fetch_bytes_url", return_value=raw) as download, patch.object(m, "MAX_SCAN_ROWS", 1):
+            rows = m._fetch_extra_rows(name, "KE", 1)
+        metadata.assert_called_once_with(feeds.AJX_METADATA, timeout=8, max_bytes=32*1024)
+        download.assert_called_once_with(feeds.SNAPSHOTS[name], timeout=12, max_bytes=4*1024*1024)
+        self.assertEqual([r["CountryShort"] for r in rows], ["KE"])
+        sig = hashlib.sha256(b"client\nproto tcp\nremote").hexdigest()
+        with patch.object(feeds, "VPNGATE_TEMPLATES", {sig}):
+            row = rows[0]
+            node = m._snapshot_node(name, row)
+            self.assertEqual((node["host_name"], node["ping"], node["sessions"]), ("test", 18, 5))
+            self.assertFalse(m.node_ready(node))
+            self.assertEqual(node["exit_ip"], "")
+            for change in (dict(Protocol="udp"), dict(Port=443.0), dict(Port=80), dict(IP="41.90.1.71"),
+                           dict(OpenVPN_ConfigData_Base64=base64.b64encode(text+b"up custom\n").decode())):
+                with self.subTest(change=change), self.assertRaises(ValueError):
+                    m._snapshot_node(name, dict(row, **change))
+
+    def test_new_mirrors_isolate_bad_digest_and_share_deduplication(self):
+        names = ("VPNGate-AJX", "VPNGate-Ezedin63", "VPNGate-Aura")
+        mirrors = {name: feeds.SNAPSHOTS[name] for name in names}
+        sig = hashlib.sha256(b"client\nproto tcp\nremote").hexdigest()
+
+        def csv_row(ip):
+            config = f"client\nproto tcp\nremote {ip} 443\n".encode()
+            return f"{ip},KE,{base64.b64encode(config).decode()}\n"
+
+        def download(url, **kwargs):
+            if url == mirrors["VPNGate-AJX"]:
+                return b"{}"
+            header = "*vpn_servers\n#IP,CountryShort,OpenVPN_ConfigData_Base64\n"
+            ips = (70, 71) if url == mirrors["VPNGate-Ezedin63"] else (71, 72)
+            return (header + "".join(csv_row(f"41.90.1.{i}") for i in ips) + "*\n").encode()
+
+        seen = {"41.90.1.70|443|tcp"}
+        _, meta = self._ajx_snapshot([{}], int(time.time()*1000))
+        with patch.object(feeds, "SNAPSHOTS", mirrors), patch.object(feeds, "VPNGATE_TEMPLATES", {sig}), \
+             patch.multiple(m, PROXY_POOL_ENABLED=False, VPNGATE_SNAPSHOTS_ENABLED=True,
+                            fetch_bytes_url=Mock(side_effect=download), fetch_json_url=Mock(return_value=meta)):
+            nodes, rejected = m.fetch_extra_candidates({}, seen)
+        self.assertEqual([(n["upstream_source"], n["ip"]) for n in nodes],
+                         [("VPNGate-Ezedin63", "41.90.1.71"), ("VPNGate-Aura", "41.90.1.72")])
+        self.assertTrue(all(not m.node_ready(n) for n in nodes))
+        self.assertEqual(rejected, {"VPNGate-AJX_fetch_error": 1, "VPNGate-Ezedin63_duplicate": 1,
+                                    "VPNGate-Aura_duplicate": 1})
 
     def test_geonode_rejects_bad_rows_and_balances_after_deduplication(self):
         rows = [geo("10.1.1.1"), geo("219.100.37.1"), geo("41.90.1.71"), geo("41.90.1.72"),
