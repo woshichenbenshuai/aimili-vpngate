@@ -1,8 +1,30 @@
 services:
+  iplark:
+    build:
+      context: .
+      dockerfile: Dockerfile.iplark
+    restart: unless-stopped
+    network_mode: none
+    init: true
+    user: "10001:10001"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 768m
+    cpus: 1.0
+    pids_limit: 160
+    shm_size: 128m
+    tmpfs:
+      - /tmp:size=192m,mode=1777
+    volumes:
+      - iplark-ipc:/run/iplark
   aimilivpn:
     build: .
     container_name: aimilivpn
     restart: unless-stopped
+    depends_on:
+      - iplark
     cap_add:
       - NET_ADMIN
     devices:
@@ -78,6 +100,9 @@ services:
       IPPURE_URL: https://my.ippure.com/v1/info
       IPPURE_TIMEOUT_SECONDS: "8"
       IPPURE_MAX_FRAUD_SCORE: "50"
+      IPLARK_ENABLED: "1"
+      IPLARK_TIMEOUT_SECONDS: "30"
+      IPLARK_AUTO_INTERVAL_SECONDS: "300"
       CONNECTIVITY_CHECK_ENABLED: "1"
       CONNECTIVITY_CHECK_URL: https://www.gstatic.com/generate_204
       CONNECTIVITY_CHECK_TIMEOUT_SECONDS: "5"
@@ -95,6 +120,10 @@ services:
       BLACKLIST_TTL_SECONDS: "21600"
     volumes:
       - ./vpngate_data:/data
+      - iplark-ipc:/run/iplark
+
+volumes:
+  iplark-ipc:
 
 networks:
   aimili-net:

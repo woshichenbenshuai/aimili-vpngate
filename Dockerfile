@@ -62,6 +62,9 @@ ENV PYTHONUNBUFFERED=1 \
     IPPURE_URL=https://my.ippure.com/v1/info \
     IPPURE_TIMEOUT_SECONDS=8 \
     IPPURE_MAX_FRAUD_SCORE=50 \
+    IPLARK_ENABLED=1 \
+    IPLARK_TIMEOUT_SECONDS=30 \
+    IPLARK_AUTO_INTERVAL_SECONDS=300 \
     CONNECTIVITY_CHECK_ENABLED=1 \
     CONNECTIVITY_CHECK_URL=https://www.gstatic.com/generate_204 \
     CONNECTIVITY_CHECK_TIMEOUT_SECONDS=5 \
@@ -90,7 +93,7 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY proxy_server.py vpn_utils.py node_feeds.py node_stability.py coverage_metrics.py vpngate_manager.py ./
+COPY proxy_server.py vpn_utils.py node_feeds.py node_stability.py coverage_metrics.py iplark.py iplark_bridge.py vpngate_manager.py ./
 
 RUN mkdir -p /data
 

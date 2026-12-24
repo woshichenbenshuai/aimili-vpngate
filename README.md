@@ -193,6 +193,9 @@ GeoNode 的全局和重点地区候选合并去重，共用默认 400 个名额�
 | `IPPURE_ENABLED` / `IPPURE_MAX_FRAUD_SCORE` | 1 / 50 | 启用 IPPure 复核。有效风险分超过阈值时，默认淘汰该出口 |
 | `IPPURE_URL` | `https://my.ippure.com/v1/info` | 自查接口。只配置可信且返回格式兼容的 HTTPS 地址。更换接口后需重新查询 |
 | `IPPURE_TIMEOUT_SECONDS` | 8 | 单次 IPPure 查询的超时时间，单位为秒 |
+| `IPLARK_ENABLED` | 1 | 启用 IPLark 网页评分，设为 `0` 关闭 |
+| `IPLARK_TIMEOUT_SECONDS` | 30 | 单次 IPLark 查询的超时时间，单位为秒 |
+| `IPLARK_AUTO_INTERVAL_SECONDS` | 300 | IPLark 自动查询间隔，单位为秒 |
 | `CONNECTIVITY_CHECK_ENABLED` / `CONNECTIVITY_CHECK_URL` | 1 / https://www.gstatic.com/generate_204 | 检查出口对指定网址的连通性和延迟 |
 | `PROXY_DEGRADE_FAIL_THRESHOLD` / `PROXY_DEGRADE_MAX_SUCCESS_RATE` | 5 / 0.25 | 网关真实流量连续拨号失败阈值与 5 分钟滑动窗口成功率劣化阈值（触发秒级自愈复测） |
 | `IP_INFO_FALLBACK_URL` / `IP_INFO_FALLBACK_WORKERS` | ipwho.is / 4 | ip-api 批量查询缺失时的备用出口归属渠道和并发数 |
@@ -210,6 +213,16 @@ GeoNode 的全局和重点地区候选合并去重，共用默认 400 个名额�
 管理页分别显示本地纯度和 IPPure 风险。将鼠标悬停在 IPPure 标签上可查看查询时间。未取得有效评分时，标签显示「无数据」「出口不匹配」等状态。顶部的已评分出口数只统计通过本地纯度策略的独立出口 IP。勾选「仅有 IPPure 评分」可与地区、来源等筛选条件叠加。
 
 常规探测只复用出口 IP 和接口地址均匹配的完整有效结果，缓存期为 7 天。旧版记录缺少匹配信息时需重新检测。后台优先续测仅剩一个连通出口的地区，用剩余的续测名额分批刷新已过期的评分，两项合计最多占每轮预算的四分之一。启用 IPPure 后，在当前代理卡片点击「复测出口」会跳过缓存，发起新查询。
+
+#### IPLark 网页评分
+
+**IPLark 评分范围为 0–100，独立于 IPPure，不影响本地综合纯度或自动切换。** 在当前代理卡片点击「查 IPLark」可查询活动出口。要查询其他节点，在该节点所在行单独点击「检测」。手动查 IPLark 不会改变 IPPure 评分。勾选「仅有 IPLark 评分」可筛选已有有效评分的节点。
+
+系统自动查询活动出口，并从已连通的节点中抽样检测。同一时间只运行一次 IPLark 查询，服务繁忙时跳过当次自动查询。因此部分节点可能暂时没有评分。自动查询间隔设为 `0` 时仅接受手动查询。若显示「查询受阻」，请在已使用当前代理的浏览器打开官网并核对出口 IP。官网自行查看的分数不会写回节点。
+
+查询时，隔离的 Chromium 浏览器通过待测出口打开 [IPLark 自查页面](https://iplark.com/check)，自动点击「开始检测」。只有页面显示的 IP 与实测出口 IP 一致时才采用评分。有效结果按出口 IP 缓存 7 天。遇到网站拦截或限流时，程序停止本次查询并在管理页显示相应状态。
+
+在仓库目录运行 `docker compose up -d --build`，即可启动管理程序和独立的 `iplark` 浏览器服务。该服务使用 `network_mode: none`，仅通过 Unix 套接字连接管理程序。浏览器只能通过待测出口以 HTTPS 访问 IPLark。若只部署主程序（例如使用 `install.sh` 源码安装），缺少浏览器服务时无法发起新的 IPLark 查询，其他功能仍可使用。
 
 #### 部署要求
 
@@ -270,6 +283,22 @@ Higher local purity is better. Lower IPPure risk is better. Risk ranges from 0 t
 The dashboard labels IPPure results separately. Hover over the IPPure badge for the query time. Missing scores show a status such as unavailable or exit mismatch. The scored exit count covers distinct IPs that passed local purity checks. Combine **仅有 IPPure 评分** (scored only) with the region or source filters.
 
 Routine probes reuse complete, valid results for seven days only when both the exit IP and endpoint URL match. Older records without matching information require a fresh check. The scheduler prioritizes regions with only one reachable exit, then refreshes expired scores within the same quarter of the probe budget. Click **复测出口** on the active proxy card to request a new score without using the cache.
+
+### IPLark website checks
+
+**IPLark reports a separate score from 0 to 100.** It does not affect local purity or automatic failover. Click **查 IPLark** on the active proxy card to check the current exit. For an inactive node, click **检测** in its row. A manual IPLark check leaves the IPPure score unchanged. Select **仅有 IPLark 评分** to show nodes with a valid IPLark score.
+
+Automatic checks cover the active exit and a sample of reachable nodes. Only one IPLark query runs at a time. If the service is busy, it skips that automatic check, so some nodes may have no score. Set the interval to `0` for manual checks only. If the site requires verification, open the official page in a browser connected to the same proxy and compare the displayed IP with the active exit. This manual comparison does not populate the dashboard score.
+
+An isolated Chromium browser opens the [IPLark self-check page](https://iplark.com/check) through the exit under test and clicks **开始检测**. The manager accepts a score only when the IP shown on the page matches the measured exit IP. It caches valid results by exit IP for seven days. If the site blocks or rate-limits a request, the check stops and the dashboard shows the corresponding status.
+
+Run `docker compose up -d --build` in the repository directory to start the manager and the separate `iplark` browser service. The browser service uses `network_mode: none` and communicates with the manager only through a Unix socket. Its only permitted web traffic is HTTPS to IPLark through the exit under test. A manager-only installation, such as a source installation using `install.sh`, cannot run new IPLark queries without the browser service. Other features continue to work.
+
+| Environment variable | Default | Purpose |
+| --- | ---: | --- |
+| `IPLARK_ENABLED` | 1 | Enable IPLark website checks. Set to `0` to disable them. |
+| `IPLARK_TIMEOUT_SECONDS` | 30 | Timeout in seconds for one IPLark query |
+| `IPLARK_AUTO_INTERVAL_SECONDS` | 300 | Interval in seconds between automatic IPLark queries |
 
 ### Additional proxy filters
 

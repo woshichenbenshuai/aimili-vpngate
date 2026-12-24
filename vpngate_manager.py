@@ -44,6 +44,8 @@ import proxy_server
 import node_feeds
 import node_stability
 import coverage_metrics
+import iplark
+import iplark_bridge
 
 API_URL = "https://www.vpngate.net/api/iphone/"
 PUBLICVPNLIST_URL = os.environ.get("PUBLICVPNLIST_URL", "https://publicvpnlist.com/")
@@ -200,6 +202,9 @@ IPPURE_URL = os.environ.get("IPPURE_URL", vpn_utils.IPPURE_DEFAULT_URL).strip()
 IPPURE_NODE_FIELDS = (*vpn_utils.IPPURE_FIELDS, "ippure_status", "ippure_ip", "ippure_source_id")
 IPPURE_TIMEOUT_SECONDS = int(os.environ.get("IPPURE_TIMEOUT_SECONDS", "8"))
 IPPURE_MAX_FRAUD_SCORE = int(os.environ.get("IPPURE_MAX_FRAUD_SCORE", "50"))
+IPLARK_ENABLED = os.environ.get("IPLARK_ENABLED", "1").strip().lower() not in {"0", "false", "no", "off"}
+IPLARK_TIMEOUT_SECONDS = max(5, min(60, int(os.environ.get("IPLARK_TIMEOUT_SECONDS", "30"))))
+IPLARK_AUTO_INTERVAL_SECONDS = max(0, int(os.environ.get("IPLARK_AUTO_INTERVAL_SECONDS", "300")))
 CONNECTIVITY_CHECK_ENABLED = os.environ.get("CONNECTIVITY_CHECK_ENABLED", "1").strip().lower() not in {
     "0", "false", "no", "off",
 }
@@ -295,6 +300,10 @@ is_connecting = False
 last_active_ping_time = 0.0
 last_active_latency = 0
 pending_health_samples: dict[str, list[list[int]]] = {}
+iplark_slot = threading.Lock()
+iplark_next_sample = 0.0
+iplark_cooldown_until = 0.0
+iplark_pending_ip = ""
 _host_public_ip: str | None = None
 
 def ensure_dirs() -> None:
@@ -538,6 +547,7 @@ def get_state(updates: dict[str, Any] | None = None) -> dict[str, Any]:
     state["ippure_enabled"] = bool(IPPURE_ENABLED and IPPURE_URL)
     state["ippure_timeout_seconds"] = IPPURE_TIMEOUT_SECONDS
     state["ippure_max_fraud_score"] = IPPURE_MAX_FRAUD_SCORE
+    state["iplark_enabled"] = IPLARK_ENABLED
     state.setdefault("connectivity_check_enabled", CONNECTIVITY_CHECK_ENABLED)
     state.setdefault("connectivity_check_url", CONNECTIVITY_CHECK_URL)
     state.setdefault("connectivity_check_timeout_seconds", CONNECTIVITY_CHECK_TIMEOUT_SECONDS)
@@ -581,6 +591,10 @@ def get_state(updates: dict[str, Any] | None = None) -> dict[str, Any]:
         state["proxy_purity_status"] = active.get("purity_status")
     for key in vpn_utils.IPPURE_FIELDS:
         state["proxy_" + key] = active.get(key) if state["proxy_ippure_status"] == "verified" else None
+    live = iplark_fields(active, active.get("exit_ip", ""), time.time())
+    state["proxy_iplark_status"] = live["iplark_status"]
+    state["proxy_iplark_score"] = live.get("iplark_score")
+    state["proxy_iplark_checked_at"] = live.get("iplark_checked_at")
     state["source_stats"] = source_stats(nodes)
     state.update(pool_stats(nodes))
     now = time.time()
@@ -1735,6 +1749,15 @@ def verified_exits(nodes: list[dict[str, Any]], now: float) -> dict[str, str]:
             exits[node["exit_ip"]] = node.get("exit_country") or exits.get(node["exit_ip"], "")
     return exits
 
+
+def iplark_fields(info: dict, ip: str, now: float) -> dict:
+    status = iplark.status(info, ip, now) if IPLARK_ENABLED else "disabled"
+    if status == "verified":
+        return {key: info[key] for key in iplark.FIELDS}
+    if IPLARK_ENABLED and ip and ip == iplark_pending_ip:
+        status = "pending"
+    return {"iplark_status": status}
+
 def pool_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
     now = time.time()
     ready = [n for n in nodes if node_ready(n, now)]
@@ -1746,6 +1769,8 @@ def pool_stats(nodes: list[dict[str, Any]]) -> dict[str, Any]:
         "high_purity_nodes": len(ready),
         "valid_nodes": len(exits),
         "ippure_scored_exits": len({n["exit_ip"] for n in ready if ippure_status(n, now) == "verified"}),
+        "iplark_scored_exits": len({n["exit_ip"] for n in ready
+                                     if IPLARK_ENABLED and iplark.status(n, n["exit_ip"], now) == "verified"}),
         "valid_countries": len(countries),
         "valid_by_country": dict(countries),
         "reachable_nodes": len(reachable),
@@ -1842,6 +1867,14 @@ def finalize_probe_result(
         result.update({key: enrichment.get(key) if status == "verified" else None
                        for key in IPPURE_NODE_FIELDS})
         result["ippure_status"] = status
+        # Browser checks run separately from routine health tests. Reuse a
+        # result only for the same measured exit, never for a rotating IP.
+        lark = enrichment if "iplark_status" in enrichment else (
+            base if result["exit_ip"] == base.get("exit_ip") else {})
+        result.update({key: lark.get(key) for key in iplark.FIELDS})
+        result["iplark_status"] = iplark.status(lark, result["exit_ip"], now)
+        if result["iplark_status"] != "verified":
+            result.update(iplark_score=None, iplark_ip=None, iplark_checked_at=None)
         allow_proxy = bool(ALLOW_OPENVPN_PROXY_FLAG and node_transport(base) == "openvpn")
         apply_purity_score(result, allow_proxy_flag=allow_proxy)
         effective = {**base, **result}
@@ -1895,6 +1928,11 @@ def public_node(node: dict[str, Any], now: float) -> dict[str, Any]:
     item = node.copy()
     normalize_ippure(item, now)
     item["ippure_status"] = ippure_status(item, now)
+    lark = iplark_fields(item, item.get("exit_ip", ""), now)
+    for key in iplark.FIELDS:
+        item.pop(key, None)
+    item.update(lark)
+    item.pop("iplark_ip", None)
     if item.get("id") == active_openvpn_node_id:
         include_pending_health(item)
     item["stability"] = node_stability.summary(item, now)
@@ -3433,6 +3471,111 @@ def probe_transport_extras(expected_ip: str, transport_args: list[str], *, refre
     return extras
 
 
+def lookup_iplark(ip: str, route: dict, *, manual: bool = False, sample: bool = False) -> dict:
+    """A busy or failed browser must never fail the underlying VPN check."""
+    global iplark_cooldown_until, iplark_pending_ip, iplark_next_sample
+    if not IPLARK_ENABLED:
+        return {"iplark_status": "disabled"}
+    if not is_public_ipv4(ip):
+        return {"iplark_status": "invalid"}
+    if not iplark_slot.acquire(blocking=False):
+        return {"iplark_status": "busy"}
+    try:
+        now = time.monotonic()
+        if not manual:
+            if not IPLARK_AUTO_INTERVAL_SECONDS or (sample and now < iplark_next_sample):
+                return {"iplark_status": "unchecked"}
+            cached = iplark.get_cached(ip)
+            if cached:
+                return cached
+        if now < iplark_cooldown_until:
+            return {"iplark_status": "rate_limited"}
+        if sample and not manual:
+            iplark_next_sample = now + IPLARK_AUTO_INTERVAL_SECONDS
+        iplark_pending_ip = ip
+        data = iplark_bridge.query(ip, route, IPLARK_TIMEOUT_SECONDS)
+        status = iplark.status(data, ip, time.time())
+        if status == "verified":
+            iplark.save_cached(data)
+            return data
+        if status == "rate_limited":
+            iplark_cooldown_until = time.monotonic() + max(900, IPLARK_AUTO_INTERVAL_SECONDS)
+        return {"iplark_status": status}
+    except Exception as exc:
+        print(f"[IPLark] {type(exc).__name__}", flush=True)
+        return {"iplark_status": "unavailable"}
+    finally:
+        iplark_pending_ip = ""
+        iplark_slot.release()
+
+
+def add_probe_iplark(node: dict, ip: str, route: dict, extras: dict) -> None:
+    manual = bool(node.get("_manual_iplark"))
+    if not IPLARK_ENABLED or (not manual and (
+            not IPLARK_AUTO_INTERVAL_SECONDS or time.monotonic() < iplark_next_sample
+            or (CONNECTIVITY_CHECK_ENABLED and extras.get("reachability_ok") is not True)
+            or (ip == node.get("exit_ip") and iplark.status(node, ip, time.time()) == "verified"))):
+        return
+    info = lookup_iplark(ip, route, manual=manual, sample=True)
+    if info["iplark_status"] not in ("busy", "unchecked"):
+        extras.update(info)
+
+
+def check_active_iplark(*, manual: bool = True) -> dict:
+    if not IPLARK_ENABLED:
+        return {"ok": False, "iplark_status": "disabled"}
+    checked_id = active_openvpn_node_id
+    current = read_json(STATE_FILE, {})
+    ip = current.get("proxy_ip")
+    if (not checked_id or is_connecting or not current.get("proxy_ok")
+            or checked_id != current.get("active_openvpn_node_id") or not is_public_ipv4(ip)):
+        return {"ok": False, "iplark_status": "unavailable", "error": "没有已确认的活动出口"}
+    # The read-only IP field on /check independently confirms this exit.
+    data = lookup_iplark(ip, {"scheme": "socks5", "host": "127.0.0.1", "port": LOCAL_PROXY_PORT},
+                         manual=manual)
+    status = data["iplark_status"]
+    if status in ("busy", "unchecked"):
+        return {"ok": False, "iplark_status": status}
+    with lock:
+        latest = read_json(STATE_FILE, {})
+        if (checked_id != active_openvpn_node_id or is_connecting or ip != latest.get("proxy_ip")
+                or not latest.get("proxy_ok") or checked_id != latest.get("active_openvpn_node_id")):
+            return {"ok": False, "iplark_status": "mismatch", "error": "查询期间出口已变化"}
+        nodes = cached_nodes()
+        node = next((n for n in nodes if n["id"] == checked_id and n.get("exit_ip") == ip), None)
+        if node is None:
+            return {"ok": False, "iplark_status": "mismatch"}
+        node.update({k: data.get(k) for k in iplark.FIELDS})
+        write_json(NODES_FILE, nodes)
+        set_state()
+    return {"ok": status == "verified", **{k: v for k, v in data.items() if k != "iplark_ip"}}
+
+
+def active_iplark_loop() -> None:
+    """Keep browser work out of the 30-second health loop and connection path."""
+    last = None
+    retry = 0.0
+    while IPLARK_ENABLED and IPLARK_AUTO_INTERVAL_SECONDS:
+        time.sleep(10)
+        try:
+            state = read_json(STATE_FILE, {})
+            identity = (active_openvpn_node_id, state.get("proxy_ip"))
+            if not identity[0] or is_connecting or not state.get("proxy_ok"):
+                continue
+            if identity == last and time.monotonic() < retry:
+                continue
+            if (state.get("proxy_iplark_status") == "verified" and state.get("proxy_iplark_checked_at")
+                    and 0 <= time.time() - state["proxy_iplark_checked_at"] < iplark.TTL_SECONDS):
+                continue
+            info = check_active_iplark(manual=False)
+            if info["iplark_status"] != "busy":
+                last = identity
+                delay = 6 * 3600 if info["iplark_status"] == "blocked" else IPLARK_AUTO_INTERVAL_SECONDS
+                retry = time.monotonic() + max(delay, IPLARK_AUTO_INTERVAL_SECONDS)
+        except Exception as exc:
+            print(f"[IPLark] {type(exc).__name__}", flush=True)
+
+
 def get_host_public_ip() -> str:
     global _host_public_ip
     if _host_public_ip is not None:
@@ -3489,6 +3632,7 @@ def probe_proxy(node: dict[str, Any]) -> tuple[str, int]:
                     raise RuntimeError("代理出口与本机公网 IP 相同，已拒绝")
                 elapsed = max(1, int((time.monotonic() - started) * 1000))
                 extras = probe_transport_extras(str(ip), ["--noproxy", "", "--proxy", proxy_url])
+                add_probe_iplark(node, str(ip), {"scheme": scheme, "host": host, "port": port}, extras)
                 if extras:
                     node["_probe_extras"] = extras
                 return str(ip), parse_int(extras.get("reachability_ms")) or elapsed
@@ -3520,6 +3664,7 @@ def probe_tunnel(node: dict[str, Any]) -> tuple[str, int]:
         with probe_route(idx) as dev:
             ip, latency = measure_exit_ip(dev)
             extras = probe_transport_extras(ip, ["--noproxy", "*", "--interface", f"if!{dev}"])
+            add_probe_iplark(node, ip, {"dev": dev}, extras)
             if extras:
                 node["_probe_extras"] = extras
             return ip, parse_int(extras.get("reachability_ms")) or latency
@@ -3532,13 +3677,13 @@ def probe_tunnel(node: dict[str, Any]) -> tuple[str, int]:
 
 
 def test_node_by_id(node_id: str) -> dict[str, Any]:
-    results = test_multiple_nodes([node_id])
+    results = test_multiple_nodes([node_id], manual_iplark=True)
     if results:
         return results[0]
     raise ValueError(f"Node not found or changed: {node_id}")
 
 
-def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
+def test_multiple_nodes(node_ids: list[str], *, manual_iplark: bool = False) -> list[dict[str, Any]]:
     # Respect the scheduler's order even when nodes.json is sorted for display.
     by_id = {node["id"]: node for node in cached_nodes()}
     to_test = [by_id[nid] for nid in dict.fromkeys(node_ids) if nid in by_id]
@@ -3554,6 +3699,7 @@ def test_multiple_nodes(node_ids: list[str]) -> list[dict[str, Any]]:
         for n in to_test:
             if n["id"] != active_openvpn_node_id:
                 probe_copy = dict(n)
+                probe_copy["_manual_iplark"] = manual_iplark
                 futures[executor.submit(probe_node, probe_copy)] = (n, probe_copy)
         for future in concurrent.futures.as_completed(futures):
             node, probe_copy = futures[future]
@@ -4068,6 +4214,7 @@ def merge_node_history(candidate: dict[str, Any], previous: dict[str, Any] | Non
             "last_success_at", "last_failure_at", "owner", "asn", "as_name",
             "location", "ip_type", "quality", "is_proxy", "is_hosting", "is_mobile",
             *IPPURE_NODE_FIELDS,
+            *iplark.FIELDS,
             "reachability_ok", "reachability_ms",
             "purity_score", "purity_status", "exit_ip",
             "purity_reasons", "exit_country", "exit_verified_at",
@@ -5147,11 +5294,12 @@ INDEX_HTML = r"""<!doctype html>
     #country_filter { width: 190px; }
     #page_size { width: 92px; }
     #search { flex: 1; min-width: 220px; }
-    .ippure-toggle, .local-score { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
-    .ippure-toggle { font-size: 13px; cursor: pointer; min-height: 38px; }
-    #ippure_filter { width: 16px; height: 16px; padding: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
-    #ippure_filter:disabled + span { color: var(--text-muted); }
+    .score-toggle, .local-score { display: flex; align-items: center; gap: 6px; white-space: nowrap; }
+    .score-toggle { font-size: 13px; cursor: pointer; min-height: 38px; }
+    .score-toggle input { width: 16px; height: 16px; padding: 0; margin: 0; accent-color: var(--accent); cursor: pointer; }
+    .score-toggle input:disabled + span { color: var(--text-muted); }
     #kpi_ippure { color: #c7d2fe; }
+    #kpi_iplark { color: #7dd3fc; }
     .score-hint { display: block; color: var(--text-secondary); font-weight: 400; letter-spacing: 0; }
 
     /* Table */
@@ -5420,10 +5568,11 @@ INDEX_HTML = r"""<!doctype html>
       display: flex;
       flex-direction: column;
       gap: 8px;
-      max-width: 360px;
+      max-width: min(360px, calc(100vw - 44px));
       pointer-events: none;
     }
     .toast {
+      overflow-wrap: anywhere;
       pointer-events: auto;
       padding: 11px 15px;
       border-radius: 11px;
@@ -5457,8 +5606,9 @@ INDEX_HTML = r"""<!doctype html>
       .header-actions { width: 100%; }
       .header-actions > button { flex: 1; }
       #pool_filter, #transport_filter, #country_filter, #search, #page_size { width: 100%; flex: none; }
-      .active-actions { width: 100%; }
-      .active-actions button { flex: 1; }
+      .active-actions { width: 100%; flex-wrap: wrap; gap: 6px; }
+      .active-actions button { flex: 1 0 auto; padding: 0 6px; font-size: 12px; }
+      .score-toggle { flex: 1 0 auto; font-size: 12px; }
       .brand-text { min-width: 0; }
       .coverage { padding: 10px; }
       .coverage-grid { grid-template-columns: minmax(0, 1fr); }
@@ -5531,6 +5681,7 @@ INDEX_HTML = r"""<!doctype html>
       </div>
       <div id="kpi_nodes_sub" class="kpi-sub">候选目录统计中...</div>
       <div id="kpi_ippure" class="kpi-sub">IPPure 评分统计中...</div>
+      <div id="kpi_iplark" class="kpi-sub">IPLark 评分统计中...</div>
     </div>
 
     <div class="kpi-card">
@@ -5615,8 +5766,11 @@ INDEX_HTML = r"""<!doctype html>
     <select id="country_filter" aria-label="地区筛选">
       <option value="">全部地区</option>
     </select>
-    <label class="ippure-toggle" title="只显示有有效 IPPure 风险分的节点，可与其他筛选条件叠加">
+    <label class="score-toggle" title="只显示有有效 IPPure 风险分的节点，可与其他筛选条件叠加">
       <input type="checkbox" id="ippure_filter"><span>仅有 IPPure 评分</span>
+    </label>
+    <label class="score-toggle" title="仅显示已取得有效 IPLark 评分的节点，可与 IPPure 同时筛选">
+      <input type="checkbox" id="iplark_filter"><span>仅有 IPLark 评分</span>
     </label>
     <input id="search" placeholder="搜索国家、出口 IP、入口 IP、ASN、运营商或来源..." />
     <select id="page_size" aria-label="每页数量">
@@ -5713,6 +5867,7 @@ INDEX_HTML = r"""<!doctype html>
 let nodes = [];
 let state = {};
 let testingNodeIds = new Set();
+let iplarkInFlight = false;
 let currentPage = 1;
 let pageSize = 15;
 let currentPageNodes = [];
@@ -5841,14 +5996,31 @@ const ippureLabels = {
   expired: "已过期", unchecked: "未查", timeout: "查询超时", rate_limited: "查询限流"
 };
 
-function ippureStatus(n) {
-  if (state.ippure_enabled === false) return "disabled";
-  if (n.ippure_status !== "verified") {
-    return Object.prototype.hasOwnProperty.call(ippureLabels, n.ippure_status) ? n.ippure_status : "unchecked";
-  }
-  const score = n.ippure_fraud_score;
+const iplarkLabels = {...ippureLabels, blocked: "查询受阻", busy: "服务繁忙", pending: "查询中"};
+
+function scoreStatus(status, score, labels) {
+  if (status !== "verified") return Object.prototype.hasOwnProperty.call(labels, status) ? status : "unchecked";
   if (score == null || score === "") return "unavailable";
   return Number.isFinite(score) && score >= 0 && score <= 100 ? "verified" : "invalid";
+}
+
+function ippureStatus(n) {
+  return state.ippure_enabled === false ? "disabled" : scoreStatus(n.ippure_status, n.ippure_fraud_score, ippureLabels);
+}
+
+function iplarkStatus(n) {
+  return state.iplark_enabled === false ? "disabled" : scoreStatus(n.iplark_status, n.iplark_score, iplarkLabels);
+}
+
+function iplarkBadgeHtml(n) {
+  const status = iplarkStatus(n);
+  const label = status === "verified" ? `评分 ${n.iplark_score}` : iplarkLabels[status];
+  const parts = ["IPLark 独立评分，不参与自动切换"];
+  if (status !== "disabled" && status !== "unchecked" && Number.isFinite(n.iplark_checked_at) && n.iplark_checked_at > 0) {
+    parts.push("查询于 " + new Date(n.iplark_checked_at * 1000).toLocaleString("zh-CN", {hour12: false}));
+  }
+  return `<span class="badge ${status === "verified" ? "badge-cyan" : "badge-muted"}"
+                title="${esc(parts.join(" · "))}">IPLark ${label}</span>`;
 }
 
 function ippureTagsHtml(n) {
@@ -6070,11 +6242,16 @@ function getFilteredNodes() {
   const country = $("country_filter").value;
   const poolMode = $("pool_filter").value;
   const transport = $("transport_filter").value;
-  const scoredOnly = $("ippure_filter").checked;
+  const pureOnly = $("ippure_filter").checked;
+  const larkOnly = $("iplark_filter").checked;
   const seenExit = new Set();
 
   return nodes.filter(n => {
-    if (scoredOnly && ippureStatus(rowScoreInfo(n)) !== "verified") return false;
+    if (pureOnly || larkOnly) {
+      const scores = rowScoreInfo(n);
+      if (pureOnly && ippureStatus(scores) !== "verified") return false;
+      if (larkOnly && iplarkStatus(scores) !== "verified") return false;
+    }
     if (selectedSource && sourceKey(n) !== selectedSource) return false;
     if (country && nodeCountry(n) !== country) return false;
     if (transport) {
@@ -6124,12 +6301,16 @@ function renderKPIs(activeNode) {
   $("kpi_nodes_bar").style.width = `${Math.min(100, Math.round((validNodes / targetNodes) * 100))}%`;
   $("kpi_nodes_sub").textContent = (state.connectivity_check_enabled ? `连通 ${Number(state.reachable_nodes || 0)} 个 · ` : "")
     + `候选 ${nodes.length} 条 · 黑名单 ${Number(state.blacklisted_nodes || 0)} 条`;
-  const scored = Number.isInteger(state.ippure_scored_exits) ? state.ippure_scored_exits : "—";
-  const disabled = state.ippure_enabled === false;
-  $("kpi_ippure").textContent = disabled ? "IPPure 已停用" : `IPPure 已评分 ${scored} / ${validNodes} 个出口`;
-  $("kpi_ippure").title = "仅统计通过本地纯度策略的独立出口 IP";
-  $("ippure_filter").disabled = disabled;
-  if (disabled) $("ippure_filter").checked = false;
+  for (const [key, name] of [["ippure", "IPPure"], ["iplark", "IPLark"]]) {
+    const count = state[key + "_scored_exits"];
+    const disabled = state[key + "_enabled"] === false;
+    const kpi = $("kpi_" + key);
+    const filter = $(key + "_filter");
+    kpi.textContent = disabled ? `${name} 已停用` : `${name} 已评分 ${Number.isInteger(count) ? count : "—"} / ${validNodes} 个出口`;
+    kpi.title = "仅统计通过本地纯度策略的独立出口 IP";
+    filter.disabled = disabled;
+    if (disabled) filter.checked = false;
+  }
 
   const modeEl = $("kpi_purity_mode");
   if (state.allow_openvpn_proxy_flag) {
@@ -6193,6 +6374,11 @@ function activeExitInfo(node) {
       info["ippure_" + key] = state["proxy_ippure_" + key];
     }
   }
+  if (state.proxy_iplark_status !== undefined && (ip || state.proxy_iplark_status !== "verified")) {
+    for (const key of ["status", "score", "checked_at"]) {
+      info["iplark_" + key] = state["proxy_iplark_" + key];
+    }
+  }
   if (state.proxy_ok === false) {
     info.reachable = false;
     info.reachability_ok = null;
@@ -6233,6 +6419,8 @@ function renderActiveCard(activeNode) {
     const transportDesc = activeNode.transport === "proxy" ? `代理链 · ${ptag.text}` : `${ptag.text} · tun0`;
     const current = activeExitInfo(activeNode);
     const exitIp = current.exit_ip;
+    const larkStatus = iplarkStatus(current);
+    const canCheck = exitIp && !iplarkInFlight && larkStatus !== "disabled";
     const endpoint = `${activeNode.ip || activeNode.remote_host}:${activeNode.remote_port || ""}`;
     const loc = current.location || nodeCountry(current) || "-";
     const owner = current.owner || current.as_name || "-";
@@ -6257,6 +6445,7 @@ function renderActiveCard(activeNode) {
               ${latencyBadgeHtml(current.latency_ms)}
               ${purityBadgeHtml(current)}
               ${ippureTagsHtml(current)}
+              ${iplarkBadgeHtml(current)}
               ${connectivityHtml(current)}
             </div>
             <div class="active-meta">
@@ -6265,9 +6454,17 @@ function renderActiveCard(activeNode) {
               <span>类型：<strong>${esc(translateIpType(current.ip_type))}</strong></span>
               <span>来源：<strong>${esc(sourceKey(activeNode))}</strong></span>
             </div>
+            ${["blocked", "timeout", "unavailable"].includes(larkStatus) ? `
+              <div class="active-meta">
+                <span>可用已连接此代理的浏览器
+                  <a href="https://iplark.com/check" target="_blank" rel="noopener noreferrer" style="color:var(--accent)">打开 IPLark 官网</a>，请先核对出口 IP。
+                </span>
+              </div>` : ""}
           </div>
         </div>
         <div class="active-actions">
+          <button type="button" id="btn_iplark" class="btn-ghost" onclick="checkActiveIPLark()"
+            aria-busy="${iplarkInFlight}" ${canCheck ? "" : "disabled"}>${iplarkInFlight ? "查询中..." : "查 IPLark"}</button>
           <button type="button" id="btn_retest_proxy" class="btn-ghost" onclick="retestActiveProxy()">复测出口</button>
           <button type="button" class="btn-danger" onclick="disconnectNode()">断开连接</button>
         </div>
@@ -6340,9 +6537,14 @@ function render() {
   currentPageNodes = shown.slice(startIdx, endIdx);
 
   if (currentPageNodes.length === 0) {
-    const empty = ["single", "reachable"].includes($("pool_filter").value) && state.connectivity_check_enabled === false
-      ? "连通检测已关闭，当前筛选条件下没有已验证连通的出口。"
-      : "没有符合当前筛选条件的节点，可清空筛选或点击右上角「立即补齐」。";
+    let empty = "没有符合当前筛选条件的节点，可清空筛选或点击右上角「立即补齐」。";
+    if (["single", "reachable"].includes($("pool_filter").value) && state.connectivity_check_enabled === false) {
+      empty = "连通检测已关闭，当前筛选条件下没有已验证连通的出口。";
+    } else if ($("iplark_filter").checked) {
+      empty = $("ippure_filter").checked
+        ? "当前条件下暂无同时具备 IPPure 与 IPLark 评分的节点。可取消其中一项筛选。"
+        : "当前条件下暂无有效 IPLark 评分。可取消筛选，或连接节点后点击「查 IPLark」。";
+    }
     $("rows").innerHTML = `<tr><td colspan="9" style="text-align: center; color: var(--text-secondary); padding: 44px 16px;">${empty}</td></tr>`;
   } else {
     $("rows").innerHTML = currentPageNodes.map(n => {
@@ -6378,7 +6580,10 @@ function render() {
         ? `<span class="exit-tag" data-copy="${esc(n.exit_ip)}" title="点击复制实测出口 IP">出口 ${esc(n.exit_ip)}</span>`
         : "";
 
-      const testBtnHtml = `<button type="button" class="btn-sm btn-test" data-action="${isAct ? "retest" : "test"}" data-id="${esc(n.id)}" ${isTesting || (isAct && state.is_connecting) ? "disabled" : ""}>${isTesting ? "检测中..." : isAct ? "复测" : "检测"}</button>`;
+      const testTitle = isAct ? "复测活动出口" : state.iplark_enabled === false
+        ? "单独检测该节点" : "单独检测该节点时也会尝试获取 IPLark 评分";
+      const testBtnHtml = `<button type="button" class="btn-sm btn-test" data-action="${isAct ? "retest" : "test"}" data-id="${esc(n.id)}"
+        title="${testTitle}" ${isTesting || (isAct && state.is_connecting) ? "disabled" : ""}>${isTesting ? "检测中..." : isAct ? "复测" : "检测"}</button>`;
       const disableConnect = n.probe_status === "unavailable" || state.is_connecting;
       const connectBtnHtml = isAct
         ? `<button type="button" class="btn-sm btn-connected" disabled>已连接</button>`
@@ -6391,6 +6596,7 @@ function render() {
           <div class="cell-stack">
             <div class="local-score">${purityBadgeHtml(scores)}<span class="cell-sub">${esc(translateIpType(scores.ip_type))}</span></div>
             ${ippureTagsHtml(scores)}
+            ${iplarkBadgeHtml(scores)}
           </div>
         </td>
         <td>${stabilityHtml(n)}</td>
@@ -6568,6 +6774,43 @@ async function disconnectNode() {
   }
 }
 
+async function checkActiveIPLark() {
+  const active = nodes.find(n => n.active || n.id === state.active_openvpn_node_id);
+  if (!active || state.is_connecting || iplarkInFlight) return;
+  const current = activeExitInfo(active);
+  if (!current.exit_ip || iplarkStatus(current) === "disabled") return;
+  // This lookup is independent of connectivity probes and normal polling.
+  iplarkInFlight = true;
+  renderActiveCard(active);
+  let data;
+  try {
+    const response = await fetch("./api/test_iplark", {method: "POST"});
+    data = await response.json();
+    if (!data || typeof data !== "object") data = {ok: false, iplark_status: "invalid"};
+  } catch (e) {
+    data = {ok: false, error: "IPLark 查询请求失败"};
+  }
+  try {
+    await load();
+  } catch (e) {
+    showToast("面板刷新失败，请稍后重试", "error");
+  } finally {
+    iplarkInFlight = false;
+    render();
+  }
+  const status = iplarkStatus(data);
+  if (state.proxy_ip !== current.exit_ip || state.is_connecting) {
+    showToast("活动出口已变化，请查看当前出口的 IPLark 评分", "info");
+  } else if (data.ok && status === "verified") {
+    showToast(`IPLark 评分 ${data.iplark_score} · 出口 ${current.exit_ip}`, "success");
+  } else if (status === "pending" || status === "busy") {
+    showToast(`IPLark ${iplarkLabels[status]}，请稍后查看`, "info");
+  } else {
+    const reason = iplarkLabels[status] || "查询失败";
+    showToast(data.error || `IPLark ${reason}`, "error");
+  }
+}
+
 async function retestActiveProxy() {
   const active = nodes.find(n => n.active || n.id === state.active_openvpn_node_id);
   if (!active || state.is_connecting || testingNodeIds.has(active.id)) return;
@@ -6664,6 +6907,7 @@ $("coverage_leaders").addEventListener("click", e => {
   selectedSource = "";
   $("pool_filter").value = $("country_filter").value = $("transport_filter").value = "";
   $("ippure_filter").checked = false;
+  $("iplark_filter").checked = false;
   $("search").value = button.dataset.leader;
   currentPage = 1;
   render();
@@ -6671,6 +6915,7 @@ $("coverage_leaders").addEventListener("click", e => {
 });
 $("pool_filter").onchange = () => { currentPage = 1; render(); };
 $("ippure_filter").onchange = () => { currentPage = 1; render(); };
+$("iplark_filter").onchange = () => { currentPage = 1; render(); };
 $("transport_filter").onchange = () => { currentPage = 1; render(); };
 $("page_size").onchange = () => { pageSize = Number($("page_size").value) || 15; currentPage = 1; render(); };
 
@@ -7311,6 +7556,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"ok": True, "node": updated_node})
             except Exception as exc:
                 self.send_json({"ok": False, "error": str(exc)}, HTTPStatus.INTERNAL_SERVER_ERROR)
+        elif effective_path == "/api/test_iplark":
+            try:
+                self.send_json(check_active_iplark())
+            except Exception:
+                self.send_json({"ok": False, "iplark_status": "unavailable"})
         elif effective_path == "/api/test_proxy":
             try:
                 length = parse_int(self.headers.get("Content-Length"))
@@ -7471,6 +7721,7 @@ def main() -> None:
     threading.Thread(target=collector_loop, daemon=True).start()
     threading.Thread(target=coverage_loop, daemon=True).start()
     threading.Thread(target=background_proxy_checker, daemon=True).start()
+    threading.Thread(target=active_iplark_loop, daemon=True).start()
     threading.Thread(target=active_node_pinger, daemon=True).start()
     
     ui_cfg = load_ui_config()
